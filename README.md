@@ -83,6 +83,12 @@ The variables below are read by the **MCP gateway server process** itself. See [
 
 Cron and Skills MCP tools use Gateway WebSocket RPC on the same Gateway base URL (`OPENCLAW_GATEWAY_URL`), converted internally from `http(s)` to `ws(s)`.
 
+### Ports
+
+The server listens on port `4000`. [docker-compose.yml](docker-compose.yml) publishes it on every address of the host, IPv4 and IPv6, as long as `BIND_ADDRESS` is unset or empty. `BIND_ADDRESS` limits it to one address of the host: `127.0.0.1` serves the local machine alone, an IPv6 address stands in brackets, such as `[::1]`. `0.0.0.0` publishes on every IPv4 address and on no IPv6 address. Where the sandbox reaches the server over a Docker network, publish no port at all.
+
+Trade-off: the default of every address exposes the gateway operations, the cron write tools (`openclaw_cron_add`, `openclaw_cron_update`, `openclaw_cron_remove`, `openclaw_cron_run`) included, to everyone who reaches the host, because the server has no authentication of its own. Where that is more than the installation wants, set `BIND_ADDRESS` to the address the sandbox uses, or to `127.0.0.1`, or publish no port.
+
 ### Gateway device pairing
 
 WebSocket RPC tools (`openclaw_cron_*`, `openclaw_skills_*`) authenticate to the OpenClaw Gateway using an **Ed25519 device identity** during the `connect.challenge` handshake.  The flow is:
@@ -737,9 +743,11 @@ Checkout `package.json`:
 npm install
 npm run build:ts    # compiles TypeScript to dist/
 npm run build       # builds the Docker image
-npm test            # feature register, unit tests, image contract, then E2E tests inside Docker Compose
+npm test            # feature register, compose contract, unit tests, image contract, then E2E tests inside Docker Compose
 npm run deploy      # pushes the image
 ```
+
+The architecture is described in [ARCHITECTURE.md](ARCHITECTURE.md); `npm run build:doc` renders its diagrams with PlantUML.
 
 The image is built, tested and published for `linux/amd64` and `linux/arm64` by the reusable workflow of [mwaeckerlin/scratch](https://github.com/mwaeckerlin/scratch#publishing-on-docker-hub).
 

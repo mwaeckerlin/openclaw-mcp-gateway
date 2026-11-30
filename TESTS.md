@@ -46,10 +46,15 @@ Register of all tests, sorted by the [FEATURES.md](FEATURES.md) number each test
 - **F8** `test/e2e.mjs` › openclaw_skills_list, openclaw_skills_detail of the first listed skill, openclaw_skills_check.
 - **F9** `test/e2e.mjs` › a job is added, updated, run, its runs read and removed, and the refused variants of each call.
 
+## Compose contract
+
+- **F18** `tests/compose-contract.sh` › docker-compose_ports_bind_address, readme_example_ports_bind_address, selftest_fixed_address_detected — every port published in `docker-compose.yml` and in the YAML examples of the README starts with `${BIND_ADDRESS:+${BIND_ADDRESS:-}:}`, and an entry without it or with a fixed default address is detected.
+- **F18** `tests/compose-contract.sh` › docker-compose_rendered_every_address, docker-compose_renders_without_warning, docker-compose_rendered_bind_address — `docker compose config` renders without a warning, and it renders every port of `docker-compose.yml` without a host address when `BIND_ADDRESS` is unset or empty, which Docker publishes on every IPv4 and IPv6 address, and with exactly the address that `BIND_ADDRESS` names when it is set.
+
 ## Image contract
 
-- **F16** `tests/image-contract.sh` › skill_shipped — `/app/skills/openclaw-mcp-gateway/SKILL.md` in the image equals `SKILL.md`.
 - **F14** `tests/image-contract.sh` › no sh, no bash, no busybox, no perl — the image is headless.
+- **F16** `tests/image-contract.sh` › skill_shipped — `/app/skills/openclaw-mcp-gateway/SKILL.md` in the image equals `SKILL.md`.
 - **F17** `tests/image-contract.sh` › healthy_while_gateway_unreachable, logs_unreachable_gateway — the image started without a network and with a gateway address nobody serves turns healthy from its own `HEALTHCHECK`, the health output says «not reachable», and the log names the address and «not reachable» (regression: the shell form needed `/bin/sh`, which the image does not carry, and the Swarm task stayed in «Starting»).
 - **F17** `src/server.test.ts` › healthReport is ready when the gateway answers, waits and names the reason when it does not, and counts any HTTP answer as reachable.
 - **F17** `test/docker-compose.yml` — the test client waits for the HEALTHCHECK of the image; the compose file sets none of its own.

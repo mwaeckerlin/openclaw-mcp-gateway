@@ -1,5 +1,9 @@
 # Changelog
 
+- 2026-11-30 **1.1.6**
+    - `BIND_ADDRESS` limits the port that the sample stack publishes to one address of the host, `127.0.0.1` for the local machine alone; without it the port stays on every address, IPv4 and IPv6, as before
+    - The architecture of the server is documented in `ARCHITECTURE.md`, with diagrams
+
 - 2026-10-18 **1.1.5**
     - The container turns healthy in Docker Swarm: the image's health check needed a shell, which the image does not carry, so the task stayed in «Starting»; it now runs without one
     - `/healthz` says whether the OpenClaw gateway behind the bridge answers: `ready`, or `waiting for gateway` with the reason, such as `not reachable: ECONNREFUSED`; the health check shows that answer, and a bridge that does not answer at all is unhealthy

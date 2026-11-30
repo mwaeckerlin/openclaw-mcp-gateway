@@ -7,5 +7,6 @@ services:
     environment:
       OPENCLAW_GATEWAY_TOKEN:
     ports:
-      - "4000:4000"
+      # every address of the host, IPv4 and IPv6, unless BIND_ADDRESS names one
+      - "${BIND_ADDRESS:+${BIND_ADDRESS:-}:}4000:4000"
     restart: unless-stopped
