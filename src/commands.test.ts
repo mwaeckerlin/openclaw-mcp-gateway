@@ -7,7 +7,10 @@ import {
   ALLOWED_HTTP_GATEWAY_OPERATIONS,
   GATEWAY_TOKEN_SECRET_FILES,
   buildHttpInvokePayload,
+  gatewayUrlCredentials,
+  httpGatewayUrl,
   loadGatewayConfig,
+  publicGatewayUrl,
   shapeHttpToolResponse,
   validateHttpToolArguments
 } from "./commands.js";
@@ -164,6 +167,41 @@ test("loadGatewayConfig without token names the variables and every secret file"
         error.message.includes("OPENCLAW_GATEWAY_TOKEN") && paths.every((path) => error.message.includes(path))
     );
   });
+});
+
+test("loadGatewayConfig keeps user information in the URL, for the WebSocket connection through a proxy", () => {
+  withEnv({ OPENCLAW_GATEWAY_URL: "http://operator:secret-pw@gateway.example.invalid/", OPENCLAW_GATEWAY_TOKEN: "token-value" }, () => {
+    assert.equal(loadGatewayConfig().baseUrl, "http://operator:secret-pw@gateway.example.invalid/");
+  });
+});
+
+test("httpGatewayUrl drops the user information, publicGatewayUrl shows none", () => {
+  const base = "https://operator:secret-pw@gateway.example.invalid:18789/prefix/?key=query-secret";
+  assert.equal(httpGatewayUrl("/healthz", base).toString(), "https://gateway.example.invalid:18789/healthz");
+  assert.equal(publicGatewayUrl(base), "https://gateway.example.invalid:18789/prefix/");
+  const wire = Buffer.from("operator:secret-pw").toString("base64");
+  assert.deepEqual(gatewayUrlCredentials(base), ["operator", "operator", "secret-pw", "secret-pw", wire, wire]);
+  assert.deepEqual(gatewayUrlCredentials("http://openclaw:18789/"), []);
+});
+
+test("loadGatewayConfig reports an address that does not parse without the value", () => {
+  withEnv({ OPENCLAW_GATEWAY_URL: "http://operator:secret-pw@[bad/path?key=query-secret", OPENCLAW_GATEWAY_TOKEN: "token-value" }, () => {
+    assert.throws(
+      () => loadGatewayConfig(),
+      (error: Error) => /^OPENCLAW_GATEWAY_URL must be an http or https address/.test(error.message) && !/operator|secret|query|bad/.test(error.message)
+    );
+  });
+});
+
+test("loadGatewayConfig refuses another scheme and names the variable only", () => {
+  withEnv({ OPENCLAW_GATEWAY_URL: "ftp://gateway.example.invalid/", OPENCLAW_GATEWAY_TOKEN: "token-value" }, () => {
+    assert.throws(() => loadGatewayConfig(), (error: Error) => error.message === "OPENCLAW_GATEWAY_URL must use http or https");
+  });
+});
+
+test("publicGatewayUrl keeps scheme, host, port and path and drops query and fragment", () => {
+  assert.equal(publicGatewayUrl("http://openclaw:18789/"), "http://openclaw:18789/");
+  assert.equal(publicGatewayUrl("https://gateway.example.invalid/prefix/?key=query-secret#fragment-secret"), "https://gateway.example.invalid/prefix/");
 });
 
 test("loadGatewayConfig defaults OPENCLAW_GATEWAY_URL to http://openclaw:18789", () => {

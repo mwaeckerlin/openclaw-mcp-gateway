@@ -5,9 +5,9 @@
 | Reader | Administrators who run the server, developers who change it |
 | Subject | The MCP server `mwaeckerlin/openclaw-mcp-gateway`, its image and its test stack |
 | Basis | [FEATURES.md](FEATURES.md), [TESTS.md](TESTS.md), [README.md](README.md), `Dockerfile`, `src/`, `test/` |
-| Date | 2026-11-30 |
+| Date | 2026-12-01 |
 
-The structure follows [arc42](https://arc42.org/). Every external product is named by its function and mapped to its supplier in section 12.2.
+Every external product is named by its function and mapped to its supplier in section 12.2.
 
 ## 1. Introduction and Goals
 
@@ -17,8 +17,8 @@ The server gives an agent in a sandbox a fixed set of tools for the [agent gatew
 
 1. The administrator hands the gateway token to the server as the Docker secret `openclaw_gateway_token` and registers the public key of the device identity in the agent gateway (F1, F13).
 2. The agent lists the tools with `tools/list`; the tools `DISABLE_TOOLS` names are missing (F12).
-3. It calls a tool; the server checks every argument and calls the one gateway operation the tool is bound to, over HTTP or over WebSocket RPC (F2 to F9).
-4. The answer comes back with every token, credential and key removed (F10); a failure comes back as its own MCP error (F11).
+3. It calls a tool; the server checks its arguments and calls the documented HTTP or WebSocket operations for that tool (F2 to F9).
+4. The common response boundary filters registered credentials and recognised secret fields/patterns (F10); a failure comes back as its own MCP error (F11).
 
 ![openclaw-mcp-gateway user story](openclaw-mcp-gateway-user-story.svg)
 
@@ -52,9 +52,9 @@ refused --> [*]
 
 | # | Goal | Measured by |
 | --- | --- | --- |
-| 1 | The agent never holds the gateway token | the client of the end-to-end stack has no token and shares no network with the agent gateway (F1) |
-| 2 | Only operations bound to a tool run | every tool maps to one fixed gateway operation; there is no free passthrough (F2 to F9) |
-| 3 | No secret appears in an answer | the redaction of F10 runs on every answer, log lines included |
+| 1 | Gateway credentials are configured on the bridge | the end-to-end client receives no Gateway token and cannot reach the agent gateway directly (F1) |
+| 2 | Only operations bound to a tool run | each tool has defined gateway operations; there is no generic passthrough (F2 to F9) |
+| 3 | Registered credentials are masked in responses | the common boundary filters success and error output, with explicit public-identifier and usage-counter rules (F10) |
 | 4 | The container stays up while the gateway starts | `/healthz` answers `waiting for gateway`, and only a bridge that does not answer is unhealthy (F17) |
 
 ### 1.3 Stakeholders
@@ -102,7 +102,7 @@ server --> gateway : HTTP and WebSocket RPC\nwith the token
 | --- | --- |
 | Agent | MCP requests over HTTP on the client network |
 | Administrator | the settings in the environment, the token as a Docker secret |
-| [Agent gateway](#agent-gateway) | HTTP calls and WebSocket RPC calls with the gateway token and the signed device challenge, at `OPENCLAW_GATEWAY_URL` |
+| [Agent gateway](#agent-gateway) | HTTP tool calls with the Gateway token, WebSocket RPC with the token and signed device challenge, and an unauthenticated HTTP reachability probe, at `OPENCLAW_GATEWAY_URL` |
 
 ### 3.2 Technical Context
 
@@ -119,8 +119,8 @@ server --> gateway : HTTP and WebSocket RPC\nwith the token
 | Goal | Answer |
 | --- | --- |
 | Token only on the server | the agent calls tools; the server holds the token and calls the gateway itself |
-| No arbitrary gateway call | every tool is bound to one gateway operation in `commands.ts`, `readonly-rpc-tools.ts`, `cron.ts` and `skills.ts`; unknown top-level fields are refused |
-| No secret in an answer | `redactSensitive` removes secret-named keys, known token forms in free text, and the server's own gateway token by its exact value |
+| No arbitrary gateway call | tool bindings in `commands.ts`, `readonly-rpc-tools.ts`, `cron.ts` and `skills.ts` choose defined operations; unknown top-level fields are refused |
+| Filtered responses | the common `redactOutput` boundary preserves JSON structure, masks credential-named fields whole and filters registered secrets and known token forms; readonly shaping applies the same public-id policy |
 | Token not readable on the agent's network | the server sits on two networks, and the token travels only on the one the agent is not attached to |
 
 ## 5. Building Block View
@@ -185,13 +185,15 @@ Agent -> server : tools/call openclaw_cron_list
 server -> server : tool not disabled
 server -> bindings : check the arguments
 bindings -> rpc : cron.list
-rpc -> gateway : WebSocket connect with the token
+rpc -> gateway : open WebSocket connection
 gateway -> rpc : connect.challenge
-rpc -> gateway : connect, nonce signed by the device key
+rpc -> gateway : connect, Gateway token and signed device nonce
+gateway -> rpc : connect accepted
+rpc -> gateway : cron.list request
 gateway -> rpc : answer of cron.list
 rpc -> bindings : answer or error
-bindings -> server : answer with secrets removed
-server -> Agent : tool result
+bindings -> server : answer
+server -> Agent : filtered tool result
 @enduml
 ```
 
@@ -220,8 +222,10 @@ The [shared workflow](#shared-workflow) builds the image on every push to `maste
 
 ### 8.1 Security
 
-- The gateway token is read from the Docker secret; `OPENCLAW_GATEWAY_TOKEN` and the deprecated `OPENCLAW_GATEWAY_KEY` are read where no secret is mounted.
-- An agent on the same network segment as the token-carrying traffic could capture the `Authorization` header, which is why the agent and the agent gateway never share a network.
+- Token precedence is `OPENCLAW_GATEWAY_TOKEN`, the deprecated `OPENCLAW_GATEWAY_KEY`, then the first existing default secret file: `/run/secrets/openclaw_gateway_token` followed by `/run/secret/openclaw_gateway_token`. Values are trimmed; an empty or unreadable selected file stops startup. Production deployments use the secret file.
+- The bridge joins separate client and Gateway networks. HTTP bearer authentication and signed WebSocket authentication use the upstream network; the test client is checked for actual inability to reach the Gateway, with a reachable MCP service as its positive control.
+- URL user information supplies WebSocket Basic authentication. HTTP tool calls remove it and retain bearer authentication. The bridge's reachability probe sends no credentials and counts any HTTP response as reachable. Displayed addresses omit user information, query and fragment. Parser failures omit the submitted value.
+- Registered secrets include short tokens and the actual Basic-authentication wire value. Their literal, percent-encoded and once/twice JSON-escaped representations are filtered. Credential-named JSON fields are masked as a whole; public identifiers and numeric token counters are retained. A secret shorter than six characters within a longer public identifier remains visible to preserve the identifier; an exact secret value is masked.
 - `network_mode: service:openclaw` or a loopback address in `OPENCLAW_GATEWAY_URL` skip the pairing check of the gateway; the README forbids both.
 - Where the server's address lies in the gateway's `trustedProxies`, the gateway answers every call with `403 proxy_attribution_required`; `OPENCLAW_TRUSTED_PROXIES_JSON` on the gateway names the real proxies only.
 
@@ -231,16 +235,22 @@ The [shared workflow](#shared-workflow) builds the image on every push to `maste
 
 ### 8.3 Tests
 
-`npm test` runs the docs contract, the compose contract, the unit tests, the image contract and the end-to-end suite against a real agent gateway; [TESTS.md](TESTS.md) maps every test to its feature.
+`npm test` runs documentation and Compose contracts, unit tests, ownership contracts, the image contract and the end-to-end suite against a real agent gateway. [TESTS.md](TESTS.md) maps features to assertions. The E2E runner locks its checkout before mutations, uses private project/image/env identities, checks each container's ID and owner before cleanup, and preserves foreign or uninspectable resources. A failed final cleanup fails a successful run; an earlier failure retains its status. The ownership contract runs in its own copied fixture and preserves sentinel files representing another run.
+
+### 8.4 Model Probes and Log Formatting
+
+`openclaw_models_status` reads `models.authStatus`; `probe: true` requests its refresh. With a provider, it additionally calls native `models.probe` once per selected profile, or once without a profile filter for an omitted/empty list. `agentId` is forwarded. Live probes can contact model providers and consume quota. The native method fixes concurrency at two, clamps per-target timeouts to 5000–60000ms and offers no token-limit option, so unsupported overrides are refused.
+
+Each native probe call has a finite bridge deadline: `ceil(OPENCLAW_MODELS_PROBE_MAX_TARGETS / 2) × clamped timeout + OPENCLAW_MODELS_PROBE_MARGIN_MS`. Defaults are 50 targets, 20000ms per target and a 10000ms margin. The budget is configurable and must fit Node's supported timer range. Default/plain logs format time, level, subsystem and message with local timestamps; `localTime: false` selects UTC. JSON logs retain their recorded timestamps. Bounded reads reject follow mode and polling intervals.
 
 ## 9. Architecture Decisions
 
 | # | Decision | Reason | Cost |
 | --- | --- | --- | --- |
-| 9.1 | One fixed gateway operation per tool | an agent can only reach operations the server knows | a tool per operation, and a gateway method without an RPC call stays out (README «Not Implemented») |
+| 9.1 | Defined gateway operations per tool | an agent can only reach operations the server binds and validates | each binding needs a verified upstream method and request shape |
 | 9.2 | A pre-registered device identity | the first WebSocket connect succeeds without a pairing call at run time | the public key has to be registered in the gateway before the server starts |
 | 9.3 | Healthy while the gateway is unreachable | Swarm does not restart the server while the gateway starts, which takes minutes | the health state alone does not say whether the gateway answers; the health output does |
-| 9.4 | Health check without a shell | the image is [headless](#headless) | a `node -e` one-liner in the `Dockerfile` |
+| 9.4 | Health check without a shell | the image is [headless](#headless) | `dist/healthcheck.js` shares the server's effective listening-address logic |
 
 ## 10. Quality Requirements
 
@@ -265,7 +275,7 @@ The [shared workflow](#shared-workflow) builds the image on every push to `maste
 ### 11.2 Technical Debt
 
 - Tests live in two directories, `test/` for the end-to-end stack and `tests/` for the contracts.
-- The README «TODO» lists ten tools that wait for a gateway RPC method.
+- The README's [unexposed tools](README.md#unexposed-tools) list the missing upstream methods or request-shape verification required for those bindings.
 
 ## 12. Glossary
 
@@ -280,11 +290,11 @@ The [shared workflow](#shared-workflow) builds the image on every push to `maste
 ### 12.2 Logical Designations
 
 <table>
-<thead><tr><th>Logical designation</th><th>Description</th><th>Company in the UK</th><th>Company in Switzerland</th></tr></thead>
+<thead><tr><th>Logical designation</th><th>Description</th><th>Company</th></tr></thead>
 <tbody>
-<tr><td><a id="agent-gateway"></a>Agent gateway</td><td>the OpenClaw Gateway, run by the image <code>mwaeckerlin/openclaw:gateway</code></td><td colspan="2">OpenClaw, open-source project</td></tr>
-<tr><td><a id="container-engine"></a>Container engine</td><td>Docker Engine, which runs the image and the test stack</td><td colspan="2">Docker, Inc.</td></tr>
-<tr><td><a id="image-registry"></a>Image registry</td><td>Docker Hub, where the image is published</td><td colspan="2">Docker, Inc.</td></tr>
-<tr><td><a id="ci-service"></a>CI service</td><td>GitHub Actions, which runs the shared workflow</td><td colspan="2">GitHub, Inc.</td></tr>
+<tr><td><a id="agent-gateway"></a>Agent gateway</td><td>the OpenClaw Gateway, run by the image <code>mwaeckerlin/openclaw:gateway</code></td><td>OpenClaw, open-source project</td></tr>
+<tr><td><a id="container-engine"></a>Container engine</td><td>Docker Engine, which runs the image and the test stack</td><td>Docker, Inc.</td></tr>
+<tr><td><a id="image-registry"></a>Image registry</td><td>Docker Hub, where the image is published</td><td>Docker, Inc.</td></tr>
+<tr><td><a id="ci-service"></a>CI service</td><td>GitHub Actions, which runs the shared workflow</td><td>GitHub, Inc.</td></tr>
 </tbody>
 </table>

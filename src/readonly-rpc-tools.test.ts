@@ -38,6 +38,12 @@ test("openclaw_logs: rejects unknown format", () => {
 test("openclaw_logs: rejects intervalMs out of range", () => {
   assert.throws(() => validateReadonlyRpcToolArguments("openclaw_logs", { intervalMs: 50 }), /between 100 and 60000/);
 });
+test("openclaw_logs: refuses intervalMs, the polling interval of the follow mode that is not supported", () => {
+  assert.throws(
+    () => validateReadonlyRpcToolArguments("openclaw_logs", { intervalMs: 500 }),
+    /intervalMs sets the polling interval of follow mode, which this gateway does not support/
+  );
+});
 
 test("openclaw_gateway_probe: accepts valid args", () => {
   assert.doesNotThrow(() => validateReadonlyRpcToolArguments("openclaw_gateway_probe", { requireRpc: true, deep: false, noProbe: false, timeoutMs: 5000 }));
@@ -71,13 +77,34 @@ test("openclaw_channels_logs: rejects lines out of range", () => {
   assert.throws(() => validateReadonlyRpcToolArguments("openclaw_channels_logs", { lines: 10000 }), /between 1 and 5000/);
 });
 
-test("openclaw_models_status: accepts valid args", () => {
+test("openclaw_models_status: accepts the options the gateway method takes", () => {
   assert.doesNotThrow(() =>
-    validateReadonlyRpcToolArguments("openclaw_models_status", {
-      check: true, probe: false, probeProvider: "openai",
-      probeConcurrency: 4, probeMaxTokens: 200, probeTimeoutMs: 10000
-    })
+    validateReadonlyRpcToolArguments("openclaw_models_status", { check: true, probe: false, agentId: "agent-1" })
   );
+});
+test("openclaw_models_status: accepts the probe options that models.probe takes", () => {
+  assert.doesNotThrow(() =>
+    validateReadonlyRpcToolArguments("openclaw_models_status", { probe: true, probeProvider: "openai", probeProfileIds: ["p1", "p2"], probeTimeoutMs: 10000 })
+  );
+});
+test("openclaw_models_status: refuses a probe option that models.probe does not take, with the reason", () => {
+  const reasons: Record<string, [unknown, RegExp]> = {
+    probeConcurrency: [4, /fixes the concurrency at 2/],
+    probeMaxTokens: [200, /takes no token limit/]
+  };
+  for (const [key, [value, reason]] of Object.entries(reasons)) {
+    assert.throws(
+      () => validateReadonlyRpcToolArguments("openclaw_models_status", { probe: true, probeProvider: "openai", [key]: value }),
+      (error: Error) => error.message.includes(`arguments.${key} is not supported`) && reason.test(error.message),
+      key
+    );
+  }
+});
+test("openclaw_models_status: probe options without probe=true, or without probeProvider, are refused", () => {
+  assert.throws(() => validateReadonlyRpcToolArguments("openclaw_models_status", { probeProvider: "openai" }), /probeProvider takes effect only with probe=true/);
+  assert.throws(() => validateReadonlyRpcToolArguments("openclaw_models_status", { probeTimeoutMs: 6000 }), /probeTimeoutMs takes effect only with probe=true/);
+  assert.throws(() => validateReadonlyRpcToolArguments("openclaw_models_status", { probe: true, probeProfileIds: ["p1"] }), /probeProfileIds needs arguments\.probeProvider/);
+  assert.throws(() => validateReadonlyRpcToolArguments("openclaw_models_status", { probe: true, probeProvider: "openai", probeProfileIds: [" "] }), /blank entry/);
 });
 test("openclaw_models_status: rejects probeProfileIds over limit", () => {
   assert.throws(

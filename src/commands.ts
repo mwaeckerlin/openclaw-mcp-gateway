@@ -410,13 +410,60 @@ function normalizeUrl(rawUrl: string): string {
     throw new Error("OPENCLAW_GATEWAY_URL is empty");
   }
 
-  const parsed = new URL(trimmed);
+  // the value is never part of a message: it can carry credentials
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("OPENCLAW_GATEWAY_URL must be an http or https address such as http://openclaw:18789, the value is not a valid URL");
+  }
 
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("OPENCLAW_GATEWAY_URL must use http or https");
   }
 
+  // user information stays in the address: the WebSocket connection sends it as HTTP Basic authentication, for a gateway behind a proxy
   return parsed.toString();
+}
+
+/** the gateway address for logs, the health answer and errors: scheme, host, port and path, never user information, query or fragment */
+export function publicGatewayUrl(baseUrl: string): string {
+  const parsed = new URL(baseUrl);
+  return `${parsed.origin}${parsed.pathname}`;
+}
+
+/**
+ * The address for an HTTP request without user information: fetch refuses an
+ * address that carries it, and the HTTP requests authenticate with the gateway
+ * token as Bearer token, so the Basic credentials of the address go to the
+ * WebSocket connection only.
+ */
+export function httpGatewayUrl(path: string, baseUrl: string): URL {
+  const url = new URL(path, baseUrl);
+  url.username = "";
+  url.password = "";
+  return url;
+}
+
+/**
+ * The user name and password of the address, in the forms in which an error
+ * text can repeat them: each part as written and decoded, and the value the
+ * WebSocket connection sends as Basic authentication, the base64 of
+ * `user:password`.
+ */
+export function gatewayUrlCredentials(baseUrl: string): string[] {
+  const parsed = new URL(baseUrl);
+  if (!parsed.username && !parsed.password) return [];
+  const decode = (part: string): string => {
+    try {
+      return decodeURIComponent(part);
+    } catch {
+      return part;
+    }
+  };
+  const parts = [parsed.username, parsed.password].filter((part) => part.length > 0).flatMap((part) => [part, decode(part)]);
+  const pairs = [`${parsed.username}:${parsed.password}`, `${decode(parsed.username)}:${decode(parsed.password)}`];
+  return [...parts, ...pairs.map((pair) => Buffer.from(pair, "utf8").toString("base64"))];
 }
 
 function validateFilePath(pathValue: string, envVar: string): string {

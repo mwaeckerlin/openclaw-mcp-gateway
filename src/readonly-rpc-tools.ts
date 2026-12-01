@@ -1,6 +1,7 @@
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { GatewayConfig } from "./commands.js";
 import { callGatewayRpc, DeviceIdentity, GatewayRpcError } from "./gateway-rpc.js";
+import { jsonLogLine, plainLogLine } from "./log-lines.js";
 
 type JsonObject = Record<string, unknown>;
 
@@ -62,6 +63,53 @@ const SECRET_KEY_RE =
 const MAX_ARRAY_ELEMENTS_FOR_REDACTION = 300;
 const CHANNEL_LOGS_FETCH_OVERSAMPLING_FACTOR = 4;
 const CHANNEL_LOGS_BYTES_PER_LINE_ESTIMATE = 4_000;
+// options of `openclaw models status --probe` that the gateway method models.probe does not take
+const UNSUPPORTED_MODELS_STATUS_PROBE_OPTIONS: Record<string, string> = {
+  probeConcurrency: "the gateway method models.probe fixes the concurrency at 2",
+  probeMaxTokens: "the gateway method models.probe takes no token limit"
+};
+const NO_PROBE_PROVIDER_NOTE = "A live probe needs probeProvider; this call only refreshed the model authentication status (models.authStatus).";
+// models.probe clamps the timeout of each target to 5000..60000 ms (default 20000) and runs two targets at a time
+const MODELS_PROBE_MIN_TIMEOUT_MS = 5_000;
+const MODELS_PROBE_MAX_TIMEOUT_MS = 60_000;
+const MODELS_PROBE_DEFAULT_TIMEOUT_MS = 20_000;
+const MODELS_PROBE_CONCURRENCY = 2;
+// the number of targets of a call is not known beforehand: this many are assumed, and the setting raises or lowers it
+const MODELS_PROBE_DEFAULT_MAX_TARGETS = 50;
+// time for the gateway to prepare the targets and to answer, after the last target ended
+const MODELS_PROBE_DEFAULT_MARGIN_MS = 10_000;
+// the longest delay of setTimeout in Node.js
+const MAX_TIMER_MS = 2_147_483_647;
+
+function positiveIntegerSetting(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
+  return value;
+}
+
+/**
+ * How long one models.probe call may take: the gateway runs the targets of a
+ * call two at a time, each with its own timeout, so the targets need
+ * ceil(targets / 2) batches of that timeout, plus a margin. The number of
+ * targets is not known beforehand; OPENCLAW_MODELS_PROBE_MAX_TARGETS (default
+ * 50) says how many are allowed for, OPENCLAW_MODELS_PROBE_MARGIN_MS (default
+ * 10000) the margin.
+ */
+export function modelsProbeDeadlineMs(probeTimeoutMs: number | undefined, env: NodeJS.ProcessEnv = process.env): number {
+  const timeoutMs = Math.min(MODELS_PROBE_MAX_TIMEOUT_MS, Math.max(MODELS_PROBE_MIN_TIMEOUT_MS, probeTimeoutMs ?? MODELS_PROBE_DEFAULT_TIMEOUT_MS));
+  const targets = positiveIntegerSetting(env, "OPENCLAW_MODELS_PROBE_MAX_TARGETS", MODELS_PROBE_DEFAULT_MAX_TARGETS);
+  const margin = positiveIntegerSetting(env, "OPENCLAW_MODELS_PROBE_MARGIN_MS", MODELS_PROBE_DEFAULT_MARGIN_MS);
+  const deadline = Math.ceil(targets / MODELS_PROBE_CONCURRENCY) * timeoutMs + margin;
+  // a timer longer than this fires after 1 ms
+  if (!Number.isSafeInteger(deadline) || deadline > MAX_TIMER_MS) {
+    throw new Error(
+      `the deadline of models.probe, ${deadline} ms, is beyond the longest timer of ${MAX_TIMER_MS} ms; lower OPENCLAW_MODELS_PROBE_MAX_TARGETS (${targets}) or OPENCLAW_MODELS_PROBE_MARGIN_MS (${margin})`
+    );
+  }
+  return deadline;
+}
 
 export const READONLY_RPC_TOOL_DEFINITIONS: Array<{
   name: ReadonlyRpcToolName;
@@ -82,7 +130,7 @@ export const READONLY_RPC_TOOL_DEFINITIONS: Array<{
   { name: "openclaw_channels_list", description: "Configured channel accounts.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "openclaw_channels_status", description: "Channel runtime status, optionally with probes. Uses gateway RPC method channels.status.", inputSchema: { type: "object", properties: { probe: { type: "boolean" }, timeoutMs: { type: "integer", minimum: 500, maximum: 120000 } }, additionalProperties: false } },
   { name: "openclaw_channels_logs", description: "Bounded filtered channel logs with redaction. Uses gateway RPC method logs.tail filtered by channel.", inputSchema: { type: "object", properties: { channel: { type: "string", minLength: 1 }, lines: { type: "integer", minimum: 1, maximum: 5000 } }, additionalProperties: false } },
-  { name: "openclaw_models_status", description: "Model/provider auth status and probes. Uses gateway RPC method models.authStatus.", inputSchema: { type: "object", properties: { check: { type: "boolean" }, probe: { type: "boolean" }, probeProvider: { type: "string", minLength: 1 }, probeProfileIds: { type: "array", items: { type: "string" }, maxItems: 50 }, probeTimeoutMs: { type: "integer", minimum: 1000, maximum: 120000 }, probeConcurrency: { type: "integer", minimum: 1, maximum: 32 }, probeMaxTokens: { type: "integer", minimum: 1, maximum: 32000 }, agentId: { type: "string", minLength: 1 } }, additionalProperties: false } },
+  { name: "openclaw_models_status", description: "Model/provider auth status (gateway RPC method models.authStatus; probe=true refreshes it). With probe=true and probeProvider it also runs a live connection check through models.probe, one call per entry of probeProfileIds (none: the provider without a profile), probeTimeoutMs becomes its timeout (the gateway clamps it to 5000..60000 ms). Without probeProvider, probe=true only refreshes and the result says that a live probe needs probeProvider. probeConcurrency and probeMaxTokens are refused: the gateway fixes the concurrency at 2 and takes no token limit.", inputSchema: { type: "object", properties: { check: { type: "boolean" }, probe: { type: "boolean" }, probeProvider: { type: "string", minLength: 1 }, probeProfileIds: { type: "array", items: { type: "string" }, maxItems: 50 }, probeTimeoutMs: { type: "integer", minimum: 1000, maximum: 120000 }, probeConcurrency: { type: "integer", minimum: 1, maximum: 32 }, probeMaxTokens: { type: "integer", minimum: 1, maximum: 32000 }, agentId: { type: "string", minLength: 1 } }, additionalProperties: false } },
   { name: "openclaw_models_list", description: "List available models. Uses gateway RPC method models.list.", inputSchema: { type: "object", properties: { agentId: { type: "string", minLength: 1 } }, additionalProperties: false } },
   { name: "openclaw_models_aliases_list", description: "List model aliases derived from config.get.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "openclaw_models_fallbacks_list", description: "List model fallbacks derived from config.get.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
@@ -193,28 +241,129 @@ const URL_CREDENTIAL_PATTERN = /(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)[^\s/@]+@/gi
 // removed whatever their shape
 const SECRET_VALUES = new Set<string>();
 
-export function registerSecretValue(value: string | undefined): void {
-  if (value && value.trim().length >= 6) SECRET_VALUES.add(value.trim());
+// the representations in which a value reaches a text: as it is, percent-encoded
+// in an address, and escaped for a JSON string once and twice (a JSON text
+// inside a JSON string field); the longest is replaced first, so that the
+// escaped form is removed whole and no backslash of it stays behind
+function secretRepresentations(secret: string): string[] {
+  const escapeOnce = JSON.stringify(secret).slice(1, -1);
+  const escapeTwice = JSON.stringify(escapeOnce).slice(1, -1);
+  return [secret, encodeURIComponent(secret), escapeOnce, escapeTwice];
 }
+
+// one pass over the text, so that a replacement is never searched again
+let secretPattern: RegExp | undefined;
+let secretForms: string[] = [];
+
+/** every value that is registered is removed whatever its length: the gateway token has no minimum length */
+export function registerSecretValue(value: string | undefined): void {
+  if (!value || value.trim().length === 0 || SECRET_VALUES.has(value)) return;
+  SECRET_VALUES.add(value);
+  const texts = [...new Set([...SECRET_VALUES].flatMap(secretRepresentations))].filter((text) => text.length > 0).sort((a, b) => b.length - a.length);
+  secretForms = texts;
+  secretPattern = new RegExp(texts.map((text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+}
+
+export const __testing = {
+  /** a test registers its own secrets; none of an earlier test stays */
+  resetSecrets(): void {
+    SECRET_VALUES.clear();
+    secretPattern = undefined;
+    secretForms = [];
+  }
+};
 
 function redactString(value: string): string {
   let out = value;
-  for (const secret of SECRET_VALUES) out = out.split(secret).join("[REDACTED]");
+  if (secretPattern) out = out.replace(secretPattern, "[REDACTED]");
   out = out.replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]");
+  // Basic authentication: the value after an Authorization header, or any base64-looking word (with a digit, +, / or =) after «Basic»
+  out = out.replace(/(authorization["']?\s*[:=]\s*["']?)Basic\s+[^\s"',;}]+/gi, "$1Basic [REDACTED]");
+  out = out.replace(/\bBasic\s+(?=[A-Za-z0-9+/_-]*[0-9+/=])[A-Za-z0-9+/_=-]{6,}/g, "Basic [REDACTED]");
   out = out.replace(URL_CREDENTIAL_PATTERN, "$1[REDACTED]@");
   out = out.replace(KEY_VALUE_PATTERN, (match, prefix: string, secret: string) => (secret === "[REDACTED]" ? match : `${prefix}[REDACTED]`));
   for (const pattern of TOKEN_PATTERNS) out = out.replace(pattern, "[REDACTED]");
   return out;
 }
 
-export function redactSensitive(value: unknown): unknown {
-  if (typeof value === "string") return redactString(value);
-  // Arrays are bounded intentionally to prevent unbounded payload growth in diagnostics responses.
-  if (Array.isArray(value)) return value.slice(0, MAX_ARRAY_ELEMENTS_FOR_REDACTION).map((entry) => redactSensitive(entry));
+/** the text with every secret value and credential shape removed */
+export function redactText(value: string): string {
+  return redactString(value);
+}
+
+// the values under these keys are the public ids of jobs, runs, sessions and devices
+const PUBLIC_ID_KEY = /^(?:id|sessionKey|[A-Za-z]*Id)$/;
+
+/**
+ * A public id stays unless it is a registered secret as a whole or contains a
+ * secret of six or more characters. A shorter secret, such as one character,
+ * would otherwise destroy every id that happens to contain it.
+ */
+function redactPublicId(value: string): string {
+  const hit = secretForms.some((form) => (form.length >= 6 ? value.includes(form) : value === form));
+  return hit ? redactString(value) : value;
+}
+
+/**
+ * A field name that holds a credential: password, api key, secret, access or
+ * refresh token and the like. A counter such as inputTokens or totalTokens is no
+ * credential, so it is no name here; SECRET_KEY_RE, which matches any «token»,
+ * serves the readonly tools, whose answers it masks whole.
+ */
+function isCredentialKey(key: string): boolean {
+  const name = key.toLowerCase().replace(/[_-]/g, "");
+  return (
+    /(?:password|passwd|passphrase|secret|apikey|accesskey|privatekey|credential|cookie)s?$/.test(name) ||
+    /(?:authorization|bearer|signature)$/.test(name) ||
+    name.endsWith("token")
+  );
+}
+
+/**
+ * A JSON value without secrets. The whole value of a credential field, of
+ * whatever type and depth, is masked (only null stays); in any other field the
+ * string values are redacted, a public id by the id rule. Keys, numbers
+ * outside credential fields and the structure stay.
+ */
+function redactJsonValues(value: unknown, key?: string): unknown {
+  if (key !== undefined && isCredentialKey(key) && value !== null) return "[REDACTED]";
+  if (typeof value === "string") return key !== undefined && PUBLIC_ID_KEY.test(key) ? redactPublicId(value) : redactString(value);
+  if (Array.isArray(value)) return value.map((entry) => redactJsonValues(entry, key));
   if (isObject(value)) {
     const out: JsonObject = {};
-    for (const [key, child] of Object.entries(value)) {
-      out[key] = SECRET_KEY_RE.test(key) ? "[REDACTED]" : redactSensitive(child);
+    for (const [name, child] of Object.entries(value)) out[name] = redactJsonValues(child, name);
+    return out;
+  }
+  return value;
+}
+
+/**
+ * The text of a tool answer without secrets. A JSON object or array is
+ * decoded, a credential-named field is masked whole whatever its type, the
+ * string values of every other field are redacted, and it is serialised again,
+ * so that no secret, whatever its length, can change a key or the structure.
+ * Any other text is redacted as text.
+ */
+export function redactOutput(text: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return redactString(text);
+  }
+  if (typeof parsed !== "object" || parsed === null) return redactString(text);
+  return JSON.stringify(redactJsonValues(parsed), null, 2);
+}
+
+/** a value under a secret-named key is masked; a string under the key of a public id keeps its id unless it holds a secret as the id rule says */
+export function redactSensitive(value: unknown, key?: string): unknown {
+  if (typeof value === "string") return key !== undefined && PUBLIC_ID_KEY.test(key) ? redactPublicId(value) : redactString(value);
+  // Arrays are bounded intentionally to prevent unbounded payload growth in diagnostics responses.
+  if (Array.isArray(value)) return value.slice(0, MAX_ARRAY_ELEMENTS_FOR_REDACTION).map((entry) => redactSensitive(entry, key));
+  if (isObject(value)) {
+    const out: JsonObject = {};
+    for (const [name, child] of Object.entries(value)) {
+      out[name] = SECRET_KEY_RE.test(name) ? "[REDACTED]" : redactSensitive(child, name);
     }
     return out;
   }
@@ -243,7 +392,9 @@ export function validateReadonlyRpcToolArguments(toolName: ReadonlyRpcToolName, 
       readInteger(args, "limit", 1, 5_000);
       readInteger(args, "maxBytes", 1, 1_000_000);
       readBoolean(args, "follow");
-      readInteger(args, "intervalMs", 100, 60_000);
+      if (readInteger(args, "intervalMs", 100, 60_000) !== undefined) {
+        throw new Error("arguments.intervalMs sets the polling interval of follow mode, which this gateway does not support over MCP");
+      }
       const format = readString(args, "format");
       if (format && !["default", "json", "plain"].includes(format)) {
         throw new Error("arguments.format must be one of: default, json, plain");
@@ -281,6 +432,24 @@ export function validateReadonlyRpcToolArguments(toolName: ReadonlyRpcToolName, 
       readInteger(args, "probeConcurrency", 1, 32);
       readInteger(args, "probeMaxTokens", 1, 32_000);
       readString(args, "agentId");
+      for (const [key, reason] of Object.entries(UNSUPPORTED_MODELS_STATUS_PROBE_OPTIONS)) {
+        if (args[key] !== undefined) {
+          throw new Error(`arguments.${key} is not supported: ${reason}`);
+        }
+      }
+      if ((args.probeProfileIds as string[] | undefined)?.some((id) => id.trim().length === 0)) {
+        throw new Error("arguments.probeProfileIds must not contain a blank entry");
+      }
+      for (const key of ["probeProvider", "probeProfileIds", "probeTimeoutMs"] as const) {
+        if (args[key] !== undefined && args.probe !== true) {
+          throw new Error(`arguments.${key} takes effect only with probe=true`);
+        }
+      }
+      for (const key of ["probeProfileIds", "probeTimeoutMs"] as const) {
+        if (args[key] !== undefined && args.probeProvider === undefined) {
+          throw new Error(`arguments.${key} needs arguments.probeProvider`);
+        }
+      }
       break;
     case "openclaw_models_list":
       readString(args, "agentId");
@@ -341,6 +510,19 @@ function getPathValue(root: unknown, path: string): unknown {
   return current;
 }
 
+/**
+ * logs.tail returns the lines of the log file; `openclaw logs` formats them
+ * itself, so they are formatted here the way it does without a terminal: the
+ * default and `plain` print each line as time, level, subsystem and message,
+ * `json` turns each into a record. The time is in the local time zone unless
+ * localTime is false, which is the CLI's --utc.
+ */
+function formatLogTail(payload: unknown, format: string | undefined, localTime: boolean): unknown {
+  if (!isObject(payload) || !Array.isArray(payload.lines)) return payload;
+  if (format === "json") return { ...payload, lines: payload.lines.map((line) => jsonLogLine(String(line))) };
+  return { ...payload, lines: payload.lines.map((line) => plainLogLine(String(line), localTime)) };
+}
+
 function ensureSafeConfigPath(path: string): void {
   const sensitive = path
     .split(/[.\[\]]+/)
@@ -385,7 +567,7 @@ export async function runReadonlyRpcToolWithArguments(
           12_000,
           deviceIdentity
         );
-        return JSON.stringify(redactSensitive(payload), null, 2);
+        return JSON.stringify(redactSensitive(formatLogTail(payload, args.format as string | undefined, args.localTime !== false)), null, 2);
       }
       case "openclaw_gateway_probe": {
         const timeoutMs = (args.timeoutMs as number | undefined) ?? 10_000;
@@ -468,8 +650,56 @@ export async function runReadonlyRpcToolWithArguments(
         return JSON.stringify(redactSensitive({ channel, lines: filtered, returned: filtered.length }), null, 2);
       }
       case "openclaw_models_status": {
-        const status = await rpc(gatewayConfig, toolName, "models.authStatus", { refresh: args.probe === true }, 20_000, deviceIdentity);
+        const status = await rpc(
+          gatewayConfig,
+          toolName,
+          "models.authStatus",
+          { refresh: args.probe === true, ...(typeof args.agentId === "string" ? { agentId: args.agentId } : {}) },
+          20_000,
+          deviceIdentity
+        );
         const result: JsonObject = { status: redactSensitive(status) };
+        if (args.probe === true) {
+          if (typeof args.probeProvider !== "string") {
+            result.probe = { note: NO_PROBE_PROVIDER_NOTE };
+          } else {
+            // models.probe checks one provider, and one profile at most, per call
+            // no list, or an empty one, is no profile filter: one call for the provider
+            const listed = (args.probeProfileIds as string[] | undefined) ?? [];
+            const profileIds: Array<string | undefined> = listed.length > 0 ? listed : [undefined];
+            const timeoutMs = args.probeTimeoutMs as number | undefined;
+            const probes: JsonObject[] = [];
+            const deadlineMs = modelsProbeDeadlineMs(timeoutMs);
+            for (const profileId of profileIds) {
+              let answer: unknown;
+              try {
+                answer = await callGatewayRpc(
+                  gatewayConfig,
+                  "models.probe",
+                  {
+                    provider: args.probeProvider,
+                    ...(profileId !== undefined ? { profileId } : {}),
+                    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                    ...(typeof args.agentId === "string" ? { agentId: args.agentId } : {})
+                  },
+                  deadlineMs,
+                  deviceIdentity
+                );
+              } catch (error) {
+                if (error instanceof GatewayRpcError && error.kind === "timeout") {
+                  throw new McpError(
+                    ErrorCode.InternalError,
+                    `models.probe did not answer within ${deadlineMs} ms: probeTimeoutMs is the timeout of each target and the gateway checks two targets at a time; ` +
+                      "OPENCLAW_MODELS_PROBE_MAX_TARGETS and OPENCLAW_MODELS_PROBE_MARGIN_MS set the deadline of the call"
+                  );
+                }
+                mapGatewayError(toolName, error);
+              }
+              probes.push({ ...(profileId !== undefined ? { profileId } : {}), ...asObject(redactSensitive(answer)) });
+            }
+            result.probe = { provider: args.probeProvider, probes };
+          }
+        }
         if (args.check === true) {
           const providers = Array.isArray((status as JsonObject).providers) ? ((status as JsonObject).providers as unknown[]) : [];
           const bad = providers.filter((entry) => {
@@ -482,7 +712,13 @@ export async function runReadonlyRpcToolWithArguments(
         return JSON.stringify(result, null, 2);
       }
       case "openclaw_models_list":
-        return JSON.stringify(redactSensitive(await rpc(gatewayConfig, toolName, "models.list", {}, 35_000, deviceIdentity)), null, 2);
+        return JSON.stringify(
+          redactSensitive(
+            await rpc(gatewayConfig, toolName, "models.list", typeof args.agentId === "string" ? { agentId: args.agentId } : {}, 35_000, deviceIdentity)
+          ),
+          null,
+          2
+        );
       case "openclaw_models_aliases_list":
       case "openclaw_models_fallbacks_list": {
         const config = asObject(await rpc(gatewayConfig, toolName, "config.get", {}, 12_000, deviceIdentity));

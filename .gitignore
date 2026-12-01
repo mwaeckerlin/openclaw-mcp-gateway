@@ -1,3 +1,6 @@
+# lock and env files of the end-to-end runs
+build/
+
 # Logs
 logs
 *.log

@@ -1,6 +1,6 @@
 {
   "name": "@mwaeckerlin/openclaw-mcp-gateway",
-  "version": "1.1.6",
+  "version": "1.1.7",
   "description": "MCP server to give SSH-sandboxed AI agents limited access to the OpenClaw Gateway API.",
   "type": "module",
   "main": "dist/server.js",
@@ -14,12 +14,14 @@
     "stop": "docker compose down",
     "deploy": "docker compose push",
     "dev": "tsx src/server.ts",
-    "test": "npm run test:docs && npm run test:compose && npm run test:unit && npm run test:image && npm run test:e2e",
+    "test": "npm run test:docs && npm run test:compose && npm run test:unit && npm run test:ownership && npm run test:image && npm run test:e2e",
     "test:docs": "bash tests/docs-contract.sh",
     "test:compose": "bash tests/compose-contract.sh",
     "test:unit": "tsx --test src/*.test.ts",
-    "test:image": "npm run build && bash tests/image-contract.sh mwaeckerlin/openclaw-mcp-gateway",
-    "test:e2e": "node test/generate-pairing.mjs && (cd test && docker compose up --build --force-recreate --remove-orphans --abort-on-container-exit --exit-code-from test-client)"
+    "test:ownership": "bash tests/e2e-ownership.sh",
+    "test:image": "bash tests/with-image.sh mwaeckerlin/openclaw-mcp-gateway tests/image-contract.sh",
+    "test:image:contract": "bash tests/image-contract.sh",
+    "test:e2e": "bash tests/e2e.sh"
   },
   "keywords": [
     "mcp",

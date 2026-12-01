@@ -1,4 +1,12 @@
-# Changelog
+- 2026-12-01 **1.1.7**
+    - Runtime and development dependencies are updated within their supported version ranges to resolve the reported security advisories.
+    - The health probe shares the server's effective host/port settings, and the MCP server reports its package version.
+    - Success and error responses share credential filtering that preserves JSON structure, public identifiers and usage counters. Short/escaped tokens, credential-valued fields and Basic authentication are covered.
+    - WebSocket Basic authentication from the Gateway URL remains supported; displayed URLs and invalid-address diagnostics omit credentials.
+    - Model status supports native provider/profile probes and agent selection with bounded deadlines. Logs apply their documented format and time options; unsupported overrides are refused explicitly.
+    - E2E projects, images and pairing files belong to their invocation, with ownership checks and cleanup failure propagation. Image contracts check private builds and remove only containers they created.
+    - End-to-end assertions verify direct-network isolation and the completed outcome of the triggered Cron run.
+    - The README separates tool usage, client setup, administration and internals, and explains that running a scheduled job starts a real execution.
 
 - 2026-11-30 **1.1.6**
     - `BIND_ADDRESS` limits the port that the sample stack publishes to one address of the host, `127.0.0.1` for the local machine alone; without it the port stays on every address, IPv4 and IPv6, as before

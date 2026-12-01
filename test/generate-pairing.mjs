@@ -2,7 +2,8 @@
 /**
  * Generate a fresh Ed25519 device keypair for E2E tests.
  *
- * Outputs three environment variables to test/.env that docker compose reads:
+ * Writes three environment variables to the env file named on the command
+ * line, which docker compose reads with --env-file:
  *
  *   OPENCLAW_E2E_DEVICE_IDENTITY
  *     JSON-encoded DeviceIdentity for the MCP gateway container.
@@ -19,17 +20,21 @@
  *     Docker secret openclaw_gateway_token of the MCP gateway.
  *
  * Usage:
- *   node test/generate-pairing.mjs
+ *   node test/generate-pairing.mjs <env file of the run>
  *
- * This script is run automatically by the `npm test` E2E step.
+ * tests/e2e.sh runs this script for each run, under the lock of the checkout.
  */
 
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+const envFile = process.argv[2] ? resolve(process.argv[2]) : undefined;
+if (!envFile) {
+  console.error("usage: node test/generate-pairing.mjs <env file of the run>");
+  process.exit(2);
+}
+mkdirSync(dirname(envFile), { recursive: true });
 
 // SPKI DER prefix for Ed25519 public keys; the 32-byte raw key follows.
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
@@ -104,8 +109,14 @@ const envContent = [
   ""
 ].join("\n");
 
-const envFile = join(__dirname, ".env");
-writeFileSync(envFile, envContent, { mode: 0o600 });
+// a file that exists holds the pairing of a run that may be going on: it is
+// never overwritten
+try {
+  writeFileSync(envFile, envContent, { mode: 0o600, flag: "wx" });
+} catch (error) {
+  console.error(`The env file ${envFile} could not be created: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
 
 console.log(`E2E device keypair generated: deviceId=${deviceId.slice(0, 16)}…`);
 console.log(`Written to ${envFile}`);

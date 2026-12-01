@@ -1,5 +1,12 @@
+x-labels: &labels
+  # the machine queue attributes the containers to the run that started them,
+  # and tests/e2e.sh removes only a stack whose containers carry its owner
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  openclaw-mcp-gateway.e2e-owner: ${E2E_OWNER:?run the stack through tests/e2e.sh}
+
 services:
   openclaw:
+    labels: *labels
     image: mwaeckerlin/openclaw:gateway
     tmpfs:
       - /home/node/.openclaw:rw,uid=1000,gid=1000,mode=0700
@@ -32,10 +39,13 @@ services:
       start_period: 10m
 
   mcp-gateway:
+    labels: *labels
     build:
       context: ..
       dockerfile: Dockerfile
-    image: mwaeckerlin/openclaw-mcp-gateway
+    # the image of this run; tests/e2e.sh names it after the run and removes it
+    image: ${E2E_SERVER_IMAGE:?run the stack through tests/e2e.sh}
+    pull_policy: build
     # SECURITY: mcp-gateway sits on two separate bridge networks.
     # The openclaw-mcp-gateway network carries the privileged operator token
     # between mcp-gateway and the openclaw gateway.  The mcp-gateway-test-client
@@ -65,12 +75,15 @@ services:
     # no healthcheck here: the test-client waits for the HEALTHCHECK of the image
 
   test-client:
+    labels: *labels
     build:
       context: ..
       dockerfile: test/Dockerfile
     # test-client is on the mcp-gateway-test-client network only.  It can
     # reach the MCP gateway by container DNS name (mcp-gateway:4000) but has
-    # no route to the openclaw gateway and no access to the operator token.
+    # no route to the openclaw gateway and no access to the operator token;
+    # test/e2e.mjs tries to connect to the openclaw gateway by name and by the
+    # address tests/e2e.sh reads from its container.
     networks:
       - mcp-gateway-test-client
     environment:
@@ -89,7 +102,7 @@ networks:
   openclaw-mcp-gateway:
   mcp-gateway-test-client:
 
-# the token test/generate-pairing.mjs writes into test/.env for this run
+# the token test/generate-pairing.mjs writes into the env file of this run
 secrets:
   openclaw_gateway_token:
     environment: OPENCLAW_E2E_GATEWAY_TOKEN

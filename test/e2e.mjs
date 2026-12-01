@@ -9,6 +9,7 @@
  *   OPENCLAW_MCP_GATEWAY_URL  Full URL of the MCP gateway endpoint, e.g. http://mcp-gateway:4000
  */
 
+import net from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -25,6 +26,9 @@ const ID_VALIDATION_RE = /validation|mismatch|id|jobId/i;
 const E2E_CRON_EXPR = "0 3 * * *";
 // Placeholder job name used for update/remove/run calls (may not exist in the live gateway).
 const E2E_JOB_NAME = "e2e-test-job";
+
+// bound for the history to show the finished run of the triggered job on a loaded machine
+const CRON_RUN_RESULT_TIMEOUT_MS = 120_000;
 
 let passed = 0;
 let failed = 0;
@@ -59,6 +63,55 @@ async function waitForHealthz(baseUrl, timeoutMs = 120_000) {
   throw new Error(`Timed out: ${healthzUrl} not ready after ${timeoutMs}ms`);
 }
 
+const OPENCLAW_GATEWAY_HOST = "openclaw";
+const OPENCLAW_GATEWAY_PORT = 18789;
+// the address of the OpenClaw gateway container, read by tests/e2e.sh from the docker network of the run
+const OPENCLAW_GATEWAY_ADDRESS = process.env.OPENCLAW_GATEWAY_ADDRESS;
+// a connection that is not accepted within this time counts as refused: the bridge networks are isolated, so the packets are dropped and never answered
+const CONNECT_TIMEOUT_MS = 5_000;
+
+/** opens a TCP connection and closes it again; resolves with the outcome, never rejects */
+function tryConnect(host, port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    const done = (outcome) => {
+      socket.destroy();
+      resolve(outcome);
+    };
+    socket.setTimeout(CONNECT_TIMEOUT_MS, () => done({ connected: false, reason: "timeout" }));
+    socket.once("connect", () => done({ connected: true, reason: "connected" }));
+    socket.once("error", (error) => done({ connected: false, reason: error.code ?? error.message }));
+  });
+}
+
+async function proveNetworkSegregation() {
+  const mcp = new URL(MCP_URL);
+  const control = await tryConnect(mcp.hostname, Number(mcp.port || 80));
+  if (control.connected) {
+    pass(`network-segregation-proof → positive control: the client connects to the MCP gateway ${mcp.host}`);
+  } else {
+    fail("network-segregation-proof → positive control failed: the client cannot connect to the MCP gateway", `${mcp.host}: ${control.reason}`);
+  }
+
+  const byName = await tryConnect(OPENCLAW_GATEWAY_HOST, OPENCLAW_GATEWAY_PORT);
+  if (byName.connected) {
+    fail("network-segregation-proof → the client reaches the OpenClaw gateway by its service name", `${OPENCLAW_GATEWAY_HOST}:${OPENCLAW_GATEWAY_PORT}`);
+  } else {
+    pass(`network-segregation-proof → the client does not reach ${OPENCLAW_GATEWAY_HOST}:${OPENCLAW_GATEWAY_PORT} (${byName.reason})`);
+  }
+
+  if (!OPENCLAW_GATEWAY_ADDRESS) {
+    fail("network-segregation-proof → OPENCLAW_GATEWAY_ADDRESS is not set — run the end-to-end test through tests/e2e.sh");
+    return;
+  }
+  const byAddress = await tryConnect(OPENCLAW_GATEWAY_ADDRESS, OPENCLAW_GATEWAY_PORT);
+  if (byAddress.connected) {
+    fail("network-segregation-proof → the client reaches the OpenClaw gateway by its address", `${OPENCLAW_GATEWAY_ADDRESS}:${OPENCLAW_GATEWAY_PORT}`);
+  } else {
+    pass(`network-segregation-proof → the client does not reach ${OPENCLAW_GATEWAY_ADDRESS}:${OPENCLAW_GATEWAY_PORT} (${byAddress.reason})`);
+  }
+}
+
 function firstTextContent(content) {
   if (!Array.isArray(content)) return null;
   return (
@@ -73,31 +126,13 @@ async function main() {
   console.log(`Target: ${MCP_URL}\n`);
 
   // ---- NETWORK SEGREGATION PROOF ----
-  // Verify that the MCP URL uses a container DNS name (not loopback / 127.0.0.1).
-  // This confirms that test-client → mcp-gateway traffic crosses a real bridge
-  // network boundary and is NOT routed through a shared network namespace.
-  // The same separation holds for the mcp-gateway → openclaw link: both use
-  // container DNS names on separate bridge networks, so the test-client never
-  // shares an L2 segment with the privileged operator token.
-  try {
-    const mcpHost = new URL(MCP_URL).hostname;
-    const isLoopback =
-      mcpHost === "127.0.0.1" ||
-      mcpHost === "localhost" ||
-      mcpHost === "::1" ||
-      mcpHost === "::" ||
-      /^::ffff:127\./i.test(mcpHost);
-    if (isLoopback) {
-      fail(
-        "network-segregation-proof → MCP_URL must be a container DNS name, not loopback",
-        `got hostname: ${mcpHost}`
-      );
-    } else {
-      pass(`network-segregation-proof → MCP URL uses bridge DNS name: ${mcpHost}`);
-    }
-  } catch (e) {
-    fail("network-segregation-proof → could not parse MCP_URL", e.message);
-  }
+  // The test client tries to open a TCP connection to the OpenClaw gateway,
+  // by its service name and by the address of its container on the network it
+  // shares with the MCP gateway only. Both must fail. The same function
+  // connects to the MCP gateway, which proves that it can open a connection
+  // from this container. A client on the privileged network would reach the
+  // OpenClaw gateway, and these checks would fail.
+  await proveNetworkSegregation();
 
   // POSITIVE: The MCP gateway HTTP health endpoint must respond 200 OK.
   await waitForHealthz(MCP_URL);
@@ -110,6 +145,8 @@ async function main() {
 
   // Track the UUID of the job created by cron_add so later tests can reference it.
   let createdJobId = null;
+  // The runId that openclaw_cron_run returned; the run history must show its final result.
+  let startedRunId = null;
 
   try {
     // --------------------------------------------------------------- tools/list
@@ -385,6 +422,55 @@ async function main() {
       if (!res.ok) fail("openclaw_models_status -> unexpected error", res.error);
       else if (res.parsed.status !== undefined) pass("openclaw_models_status -> returned model status payload");
       else fail("openclaw_models_status -> unexpected payload", JSON.stringify(res.parsed).slice(0, 200));
+    }
+
+    // ------------------------------------------------------- openclaw_models_status with a live probe
+    // models.probe of the real gateway, asked for a provider that the stack does not have, so
+    // that no request leaves the stack: the gateway answers with its own shape, the provider,
+    // a status, no result, and the error «No check targets are available for this provider.»
+    {
+      const probeStatuses = ["ok", "auth", "rate_limit", "billing", "timeout", "format", "unknown", "no_model"];
+      try {
+        const r = await client.callTool({
+          name: "openclaw_models_status",
+          arguments: { probe: true, probeProvider: "no-such-provider", probeTimeoutMs: 5000 }
+        });
+        const t = r.isError ? null : firstTextContent(r.content);
+        if (!t) {
+          fail("openclaw_models_status (probe) -> unexpected error", JSON.stringify(r.content));
+        } else {
+          const parsed = JSON.parse(t.text);
+          const entry = parsed.probe?.probes?.[0];
+          if (
+            parsed.status !== undefined &&
+            parsed.probe?.provider === "no-such-provider" &&
+            Array.isArray(parsed.probe.probes) &&
+            parsed.probe.probes.length === 1 &&
+            entry?.provider === "no-such-provider" &&
+            probeStatuses.includes(entry.status) &&
+            Array.isArray(entry.results) &&
+            entry.results.length === 0 &&
+            entry.error === "No check targets are available for this provider."
+          ) {
+            pass(`openclaw_models_status (probe) -> models.probe answered status=${entry.status} error=${entry.error}`);
+          } else {
+            fail("openclaw_models_status (probe) -> unexpected payload", JSON.stringify(parsed).slice(0, 300));
+          }
+        }
+      } catch (e) {
+        fail("openclaw_models_status (probe) -> unexpected exception", e.message);
+      }
+    }
+
+    // NEGATIVE: the options that models.probe does not take are refused before any call
+    try {
+      const r = await client.callTool({ name: "openclaw_models_status", arguments: { probe: true, probeProvider: "openai", probeConcurrency: 4 } });
+      const text = JSON.stringify(r.content ?? r);
+      if (/probeConcurrency is not supported/.test(text)) pass("openclaw_models_status (negative) -> refuses probeConcurrency");
+      else fail("openclaw_models_status (negative) -> unexpected answer for probeConcurrency", text.slice(0, 200));
+    } catch (e) {
+      if (/probeConcurrency is not supported/.test(e.message ?? "")) pass("openclaw_models_status (negative) -> refuses probeConcurrency");
+      else fail("openclaw_models_status (negative) -> unexpected exception", e.message);
     }
 
     // ------------------------------------------------------- openclaw_models_list
@@ -884,6 +970,7 @@ async function main() {
             try {
               const parsed = JSON.parse(text.text);
               if (parsed.ok === true && typeof parsed.runId === "string") {
+                startedRunId = parsed.runId;
                 pass(`openclaw_cron_run → ${text.text.slice(0, 120)}`);
               } else {
                 fail("openclaw_cron_run → missing expected fields ok/runId", text.text.slice(0, 200));
@@ -925,31 +1012,49 @@ async function main() {
     }
 
     // ----------------------------------------------- openclaw_cron_runs
-    // POSITIVE: Tool must return the run history for all jobs (may be empty or contain the run
-    //           triggered above).
-    try {
-      const r = await client.callTool({ name: "openclaw_cron_runs" });
-      if (!r.isError) {
-        const text = firstTextContent(r.content);
-        if (!text) {
-          fail("openclaw_cron_runs → no text content", JSON.stringify(r));
-        } else {
-          try {
-            const parsed = JSON.parse(text.text);
-            if (Array.isArray(parsed.entries)) {
-              pass(`openclaw_cron_runs → ${text.text.slice(0, 120)}`);
-            } else {
-              fail("openclaw_cron_runs → missing expected field entries", text.text.slice(0, 200));
-            }
-          } catch {
-            fail("openclaw_cron_runs → response is not valid JSON", text.text.slice(0, 200));
+    // POSITIVE: The run history of the job must show the run triggered above
+    //           (its runId) as finished with status ok. The run is asynchronous, so the
+    //           history is asked again until the entry of that runId appears; the bound
+    //           covers a loaded machine, an entry that never appears fails the test.
+    if (!createdJobId || !startedRunId) {
+      fail("openclaw_cron_runs → skipped because cron_add or cron_run returned no id");
+    } else {
+      try {
+        let entry = null;
+        let last = "";
+        const deadline = Date.now() + CRON_RUN_RESULT_TIMEOUT_MS;
+        while (Date.now() < deadline) {
+          const r = await client.callTool({
+            name: "openclaw_cron_runs",
+            arguments: { scope: "job", id: createdJobId, limit: 50, sortDir: "desc" }
+          });
+          const text = r.isError ? null : firstTextContent(r.content);
+          if (!text) {
+            fail("openclaw_cron_runs → expected success, got error", JSON.stringify(r.content));
+            break;
           }
+          last = text.text;
+          const parsed = JSON.parse(text.text);
+          if (!Array.isArray(parsed.entries)) {
+            fail("openclaw_cron_runs → missing expected field entries", text.text.slice(0, 200));
+            break;
+          }
+          entry = parsed.entries.find((candidate) => candidate.runId === startedRunId && candidate.action === "finished") ?? null;
+          if (entry) break;
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
         }
-      } else {
-        fail("openclaw_cron_runs → expected success, got error", JSON.stringify(r.content));
+        if (entry) {
+          if (entry.status === "ok") {
+            pass(`openclaw_cron_runs → run ${startedRunId} of job ${createdJobId} finished with status ok`);
+          } else {
+            fail(`openclaw_cron_runs → run ${startedRunId} finished with status ${entry.status}`, JSON.stringify(entry).slice(0, 300));
+          }
+        } else if (last) {
+          fail(`openclaw_cron_runs → no finished entry for run ${startedRunId} within ${CRON_RUN_RESULT_TIMEOUT_MS}ms`, last.slice(0, 300));
+        }
+      } catch (e) {
+        fail("openclaw_cron_runs → unexpected exception", e.message);
       }
-    } catch (e) {
-      fail("openclaw_cron_runs → unexpected exception", e.message);
     }
 
     // ----------------------------------------------- openclaw_cron_remove

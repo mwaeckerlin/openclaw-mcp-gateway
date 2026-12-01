@@ -10,7 +10,10 @@ import {
   ALLOWED_HTTP_GATEWAY_OPERATIONS,
   buildHttpInvokePayload,
   GatewayConfig,
+  gatewayUrlCredentials,
+  httpGatewayUrl,
   isHttpToolName,
+  publicGatewayUrl,
   shapeHttpToolResponse,
   validateHttpToolArguments,
   loadGatewayConfig
@@ -28,11 +31,15 @@ import {
 } from "./skills.js";
 import {
   isReadonlyRpcToolName,
+  redactOutput,
+  redactText,
   registerSecretValue,
   runReadonlyRpcToolWithArguments,
   validateReadonlyRpcToolArguments
 } from "./readonly-rpc-tools.js";
 import { isToolDisabled, loadDisabledToolsFromEnv } from "./disabled-tools.js";
+import { effectiveListenAddress } from "./listen-address.js";
+import { packageVersion } from "./package-version.js";
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { pathToFileURL } from "node:url";
 
@@ -105,11 +112,35 @@ export async function runAllowedTool(toolName: string, gatewayConfig: GatewayCon
   return runAllowedToolWithArguments(toolName, {}, gatewayConfig, new Set(), deviceIdentity);
 }
 
+/**
+ * The one boundary every tool answer and every tool error passes before it
+ * leaves for the sandbox: the gateway token and every credential shape are
+ * removed from the text, whichever path produced it.
+ */
 export async function runAllowedToolWithArguments(
   toolName: string,
   toolArguments: unknown,
   gatewayConfig: GatewayConfig,
   disabledTools: ReadonlySet<string> = new Set(),
+  deviceIdentity?: DeviceIdentity
+): Promise<string> {
+  registerSecretValue(gatewayConfig.token);
+  for (const credential of gatewayUrlCredentials(gatewayConfig.baseUrl)) registerSecretValue(credential);
+  try {
+    return redactOutput(await dispatchTool(toolName, toolArguments, gatewayConfig, disabledTools, deviceIdentity));
+  } catch (error: unknown) {
+    if (error instanceof Error) {
+      error.message = redactText(error.message);
+    }
+    throw error;
+  }
+}
+
+async function dispatchTool(
+  toolName: string,
+  toolArguments: unknown,
+  gatewayConfig: GatewayConfig,
+  disabledTools: ReadonlySet<string>,
   deviceIdentity?: DeviceIdentity
 ): Promise<string> {
   if (isToolDisabled(toolName, disabledTools)) {
@@ -217,7 +248,7 @@ export async function runAllowedToolWithArguments(
   }
 
   const method = operation.requestKind === "check" ? "GET" : "POST";
-  const url = new URL(operation.requestKind === "check" ? "/healthz" : "/tools/invoke", gatewayConfig.baseUrl);
+  const url = httpGatewayUrl(operation.requestKind === "check" ? "/healthz" : "/tools/invoke", gatewayConfig.baseUrl);
   const abortController = new AbortController();
   const timeout = setTimeout(() => abortController.abort(), operation.timeoutMs);
 
@@ -284,11 +315,13 @@ export async function runAllowedToolWithArguments(
   }
 }
 
-function createMcpServer(gatewayConfig: GatewayConfig, disabledTools: ReadonlySet<string>, deviceIdentity: DeviceIdentity): Server {
+let serverVersion: string | undefined;
+
+export function createMcpServer(gatewayConfig: GatewayConfig, disabledTools: ReadonlySet<string>, deviceIdentity: DeviceIdentity): Server {
   const server = new Server(
     {
       name: "openclaw-mcp-gateway",
-      version: "1.0.0"
+      version: (serverVersion ??= packageVersion())
     },
     {
       capabilities: {
@@ -358,24 +391,6 @@ function createMcpServer(gatewayConfig: GatewayConfig, disabledTools: ReadonlySe
   return server;
 }
 
-function getMcpListenPort(): number {
-  const rawPort = process.env.OPENCLAW_MCP_PORT?.trim();
-  if (!rawPort) {
-    return 4000;
-  }
-
-  const parsed = Number.parseInt(rawPort, 10);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65_535) {
-    throw new Error("OPENCLAW_MCP_PORT must be an integer between 1 and 65535");
-  }
-
-  return parsed;
-}
-
-function getMcpListenHost(): string {
-  return process.env.OPENCLAW_MCP_HOST?.trim() || "0.0.0.0";
-}
-
 function respondJson(res: ServerResponse, statusCode: number, body: Record<string, unknown>): void {
   res.writeHead(statusCode, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
@@ -404,16 +419,18 @@ function failureCause(error: unknown): string {
  * gateway» and a bridge that does not answer at all reads as broken.
  */
 export async function healthReport(gatewayConfig: GatewayConfig): Promise<HealthReport> {
-  const url = new URL("/healthz", gatewayConfig.baseUrl).toString();
+  for (const credential of gatewayUrlCredentials(gatewayConfig.baseUrl)) registerSecretValue(credential);
+  const url = httpGatewayUrl("/healthz", gatewayConfig.baseUrl).toString();
+  const shownUrl = publicGatewayUrl(gatewayConfig.baseUrl);
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(GATEWAY_PROBE_TIMEOUT_MS) });
     await response.body?.cancel();
-    return { ok: true, status: "ready", gateway: { url: gatewayConfig.baseUrl, reachable: true, detail: `HTTP ${response.status}` } };
+    return { ok: true, status: "ready", gateway: { url: shownUrl, reachable: true, detail: `HTTP ${response.status}` } };
   } catch (error: unknown) {
     return {
       ok: true,
       status: "waiting for gateway",
-      gateway: { url: gatewayConfig.baseUrl, reachable: false, detail: `not reachable: ${failureCause(error)}` }
+      gateway: { url: shownUrl, reachable: false, detail: redactText(`not reachable: ${failureCause(error)}`) }
     };
   }
 }
@@ -467,13 +484,12 @@ async function handleMcpHttpRequest(
 export async function main(): Promise<void> {
   console.error("OpenClaw MCP Gateway: starting");
   const gatewayConfig = loadGatewayConfig();
-  console.error(`OpenClaw MCP Gateway: gateway ${gatewayConfig.baseUrl}, token loaded`);
+  console.error(`OpenClaw MCP Gateway: gateway ${publicGatewayUrl(gatewayConfig.baseUrl)}, token loaded`);
   // the bridge's own gateway token has no recognisable shape, so it is
   // removed by its exact value from everything returned to the sandbox
   registerSecretValue(gatewayConfig.token);
   const disabledTools = loadDisabledToolsFromEnv();
-  const port = getMcpListenPort();
-  const host = getMcpListenHost();
+  const { host, port } = effectiveListenAddress();
 
   // Load the stable device identity.  Check the OPENCLAW_DEVICE_IDENTITY env
   // var first (used in E2E tests where the identity is pre-generated and
