@@ -14,6 +14,9 @@
 # Usage: tests/image-contract.sh IMAGE...
 
 set -uo pipefail
+# Resolve project files from this script's location so relative and absolute
+# invocations read the same package and skill.
+CONTRACT_ROOT="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
 
 PASS=0
 FAIL=0
@@ -157,7 +160,7 @@ for image in "$@"; do
     # the agent instructions ship with the server, identical to SKILL.md here
     SHIPPED=$(docker run --rm --pull=never --entrypoint /usr/bin/node "${image}" \
         -e "process.stdout.write(require('fs').readFileSync('/app/skills/openclaw-mcp-gateway/SKILL.md', 'utf8'))" 2>&1)
-    if [[ "${SHIPPED}" == "$(cat "$(dirname "$0")/../SKILL.md")" ]]; then
+    if [[ "${SHIPPED}" == "$(cat "${CONTRACT_ROOT}/SKILL.md")" ]]; then
         _pass "${image}_skill_shipped"
     else
         _fail "${image}_skill_shipped" "/app/skills/openclaw-mcp-gateway/SKILL.md missing or different from SKILL.md"
@@ -207,7 +210,7 @@ for image in "$@"; do
     _start_refused "${image}" gateway_url_malformed_with_credentials "OPENCLAW_GATEWAY_URL must be an http or https address" \
         -e "OPENCLAW_GATEWAY_URL=http://user_that_must_not_be_printed:secret_that_must_not_be_printed@[bad/path?key=query_that_must_not_be_printed"
     # the server reports the version of package.json, which ships beside dist/
-    PACKAGE_VERSION=$(node -p "require('$(dirname "$0")/../package.json').version")
+    PACKAGE_VERSION=$(node -p "require('${CONTRACT_ROOT}/package.json').version")
     SHIPPED_VERSION=$(docker run --rm --pull=never --entrypoint /usr/bin/node "${image}" \
         -e "process.stdout.write(JSON.parse(require('fs').readFileSync('/app/package.json', 'utf8')).version)" 2>&1)
     if [[ -n "${PACKAGE_VERSION}" && "${SHIPPED_VERSION}" == "${PACKAGE_VERSION}" ]]; then

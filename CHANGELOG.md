@@ -1,3 +1,6 @@
+- 2026-12-01 **1.1.8**
+    - Image checks read the correct local package version when invoked through a relative or absolute script path.
+
 - 2026-12-01 **1.1.7**
     - Runtime and development dependencies are updated within their supported version ranges to resolve the reported security advisories.
     - The health probe shares the server's effective host/port settings, and the MCP server reports its package version.

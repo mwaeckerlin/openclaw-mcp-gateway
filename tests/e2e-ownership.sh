@@ -317,6 +317,8 @@ case "$1" in
         if [[ " $* " == *" -d "* ]]; then
             [[ "${FAKE_IMAGE_MODE}" == taken ]] && { echo "Conflict. The container name is already in use" >&2; exit 125; }
             echo "${ID}"
+        elif [[ "$*" == *"/app/package.json"* ]]; then
+            printf '%s' "${FAKE_SHIPPED_VERSION:-}"
         else
             exit "${FAKE_PROBE_STATUS:-127}"
         fi
@@ -351,6 +353,22 @@ for mode in taken rmfails; do
         _pass "image_contract_fails_on_a_container_that_cannot_be_removed"
     else
         _fail "image_contract_fails_on_a_container_that_cannot_be_removed" "exit ${IMAGE_STATUS}, removals ${REMOVALS}: ${IMAGE_OUTPUT}"
+    fi
+done
+
+# the version of package.json is found however the contract is called: relatively
+# from the root of the project, as the pipeline does, and by absolute path
+REAL_VERSION=$(node -p "require('${ROOT}/package.json').version")
+for call in relative absolute; do
+    if [[ "${call}" == relative ]]; then
+        IMAGE_OUTPUT=$(cd "${ROOT}" && PATH="${WORK}/image-bin:${PATH}" FAKE_IMAGE_MODE=ok FAKE_SHIPPED_VERSION="${REAL_VERSION}" bash tests/image-contract.sh fake-image 2>&1)
+    else
+        IMAGE_OUTPUT=$(PATH="${WORK}/image-bin:${PATH}" FAKE_IMAGE_MODE=ok FAKE_SHIPPED_VERSION="${REAL_VERSION}" bash "${ROOT}/tests/image-contract.sh" fake-image 2>&1)
+    fi
+    if [[ -n "${REAL_VERSION}" && "${IMAGE_OUTPUT}" == *"PASS  fake-image_package_json_shipped"* ]]; then
+        _pass "image_contract_finds_the_package_version_when_called_${call}ly"
+    else
+        _fail "image_contract_finds_the_package_version_when_called_${call}ly" "${IMAGE_OUTPUT: -500}"
     fi
 done
 

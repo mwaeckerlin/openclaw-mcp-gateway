@@ -59,10 +59,11 @@ Register of all tests, sorted by the [FEATURES.md](FEATURES.md) number each test
 
 `npm run test:ownership` exercises the real runner and image helpers with a fake Docker command in an isolated copied checkout. It creates no runtime stack and preserves checksummed sentinel env files representing another run.
 
-- `tests/e2e-ownership.sh` › own-stack startup/use/removal, absent/foreign/mixed owner labels, failed listings and held locks; failed startup cleanup prevents a start, failed final cleanup fails a successful run, and an earlier client failure retains its status.
+- `tests/e2e-ownership.sh` › startup, use and removal of its own stack, absent/foreign/mixed owner labels, failed listings and held locks; failed startup cleanup prevents a start, failed final cleanup fails a successful run, and an earlier client failure retains its status.
 - `tests/e2e-ownership.sh` › env_file_of_the_run_is_removed_and_those_of_other_runs_stay, test_env_and_the_env_file_of_another_run_are_not_touched and existing_pairing_file_is_not_overwritten — generated pairing files and cleanup remain confined to the owned invocation.
 - `tests/e2e-ownership.sh` › image_contract_removes_no_container_it_did_not_create and image_contract_fails_on_a_container_that_cannot_be_removed — actual image-contract functions preserve an existing conflicting container and report failed owned removal.
-- `tests/e2e-ownership.sh` › image_contract_reads_docker_status_…_of_the_interpreter_probe_correctly — the actual interpreter probes accept only status127 as absence; status0,125 and126 fail the check.
+- `tests/e2e-ownership.sh` › image_contract_reads_docker_status_…_of_the_interpreter_probe_correctly — the actual interpreter probes accept only status 127 as absence; statuses 0, 125 and 126 fail the check.
+- `tests/e2e-ownership.sh` › image_contract_finds_the_package_version_when_called_relatively and image_contract_finds_the_package_version_when_called_absolutely — the actual image contract reads the local version from its script's project directory through either invocation path.
 - `tests/e2e-ownership.sh` › image_check_runs_against_a_private_build_that_is_removed_afterwards, failed_image_build_runs_no_check, failed_image_removal_turns_a_passed_check_red, failed_check_keeps_its_status_after_a_failed_image_removal and image_check_builds_nothing_while_the_lock_is_held — the wrapper holds its private image lock through build, check and removal.
 
 ## Compose contract
