@@ -27,8 +27,14 @@ services:
       # demand forwarded client headers and answer every call with 403
       # proxy_attribution_required.
       OPENCLAW_TRUSTED_PROXIES_JSON: "[]"
+      # a Cron run needs a model; model-stub answers in the place of LiteLLM
+      LITELLM_BASE_URL: http://model-stub:4000
+      OPENCLAW_PRIMARY_MODEL: litellm/stub-model
     networks:
       - openclaw-mcp-gateway
+    depends_on:
+      model-stub:
+        condition: service_started
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18789/healthz"]
       interval: 5s
@@ -74,11 +80,22 @@ services:
         condition: service_healthy
     # no healthcheck here: the test-client waits for the HEALTHCHECK of the image
 
+  # the OpenAI-compatible model of the OpenClaw gateway, from the image of the test client
+  model-stub:
+    labels: *labels
+    image: ${E2E_CLIENT_IMAGE:?run the stack through tests/e2e.sh}
+    pull_policy: never
+    command: ["openai-stub.cjs"]
+    networks:
+      - openclaw-mcp-gateway
+
   test-client:
     labels: *labels
     build:
       context: ..
       dockerfile: test/Dockerfile
+    # the image of this run; tests/e2e.sh names it after the run and removes it
+    image: ${E2E_CLIENT_IMAGE:?run the stack through tests/e2e.sh}
     # test-client is on the mcp-gateway-test-client network only.  It can
     # reach the MCP gateway by container DNS name (mcp-gateway:4000) but has
     # no route to the openclaw gateway and no access to the operator token;
@@ -100,7 +117,9 @@ services:
 # test-client is never connected to that segment and cannot sniff the token.
 networks:
   openclaw-mcp-gateway:
+    labels: *labels
   mcp-gateway-test-client:
+    labels: *labels
 
 # the token test/generate-pairing.mjs writes into the env file of this run
 secrets:

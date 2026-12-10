@@ -1,3 +1,9 @@
+- 2026-12-10 **1.1.9**
+    - The end-to-end stack gives the OpenClaw gateway a model: the service `model-stub` answers in the place of LiteLLM (`LITELLM_BASE_URL`, `OPENCLAW_PRIMARY_MODEL=litellm/stub-model`). The current OpenClaw release ends a Cron run without a configured model with «No model is configured», so the Cron test of the scheduled pipeline failed.
+    - The end-to-end run checks the volumes and networks of its stack the way it checks its containers: a volume or network without the run's owner label, or one that cannot be listed, keeps the stack, and the message names the resource. The networks of the test stack carry the owner label.
+    - An image check ended by INT or TERM removes its private tag before it exits, with the status of the signal; a second signal during the removal does not cut it short.
+    - `ws` 8.23.2 replaces 8.21.3, which carries the high advisory GHSA-37g9-w4hg-h9qr (memory exhaustion through unbounded automatic pong answers); `ws` requires at least 8.23.2. `cross-spawn` 7.1.2 replaces 7.0.6 (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f). `npm audit` reports no vulnerability.
+
 - 2026-12-01 **1.1.8**
     - Image checks read the correct local package version when invoked through a relative or absolute script path.
 

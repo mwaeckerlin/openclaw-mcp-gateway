@@ -48,25 +48,26 @@ _others_intact() {
     [[ -f "${SENTINEL}" && "$(sha256sum < "${SENTINEL}")" == "${SENTINEL_SUM}" && "$(sha256sum < "${FIXTURE}/test/.env")" == "${TEST_ENV_SUM}" ]]
 }
 
-# the services of the test stack carry the label of the queue and the owner label
+# the services and networks of the test stack carry the label of the queue and the owner label
 echo "==> Ownership contract: tests/e2e.sh and test/docker-compose.yml"
 EMPTY_ENV="${WORK}/empty.env"
 : > "${EMPTY_ENV}"
-if env E2E_OWNER=abc12345 E2E_SERVER_IMAGE=server:probe PACTA_LOCK_HOLDER_MACHINE=probe-run OPENCLAW_E2E_GATEWAY_TOKEN=probe-token \
+if env E2E_OWNER=abc12345 E2E_SERVER_IMAGE=server:probe E2E_CLIENT_IMAGE=client:probe PACTA_LOCK_HOLDER_MACHINE=probe-run OPENCLAW_E2E_GATEWAY_TOKEN=probe-token \
     docker compose --env-file "${EMPTY_ENV}" -f "${ROOT}/test/docker-compose.yml" config --format json > "${WORK}/rendered.json" 2> /dev/null; then
     UNLABELLED=$(node -e '
         const config = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
         const services = Object.entries(config.services);
-        const missing = services.filter(([, service]) => service.labels?.["claude.machine-run"] !== "probe-run" || service.labels?.["openclaw-mcp-gateway.e2e-owner"] !== "abc12345").map(([name]) => name);
-        process.stdout.write(services.length === 3 ? missing.join(" ") : `expected 3 services, found ${services.length}`);
+        const networks = Object.entries(config.networks ?? {});
+        const missing = [...services, ...networks].filter(([, entry]) => entry.labels?.["claude.machine-run"] !== "probe-run" || entry.labels?.["openclaw-mcp-gateway.e2e-owner"] !== "abc12345").map(([name]) => name);
+        process.stdout.write(services.length === 4 && networks.length === 2 ? missing.join(" ") : `expected 4 services and 2 networks, found ${services.length} and ${networks.length}`);
     ' "${WORK}/rendered.json")
     if [[ -z "${UNLABELLED}" ]]; then
-        _pass "every_service_carries_queue_and_owner_label"
+        _pass "every_service_and_network_carries_queue_and_owner_label"
     else
-        _fail "every_service_carries_queue_and_owner_label" "without both labels: ${UNLABELLED}"
+        _fail "every_service_and_network_carries_queue_and_owner_label" "without both labels: ${UNLABELLED}"
     fi
 else
-    _fail "every_service_carries_queue_and_owner_label" "docker compose config failed on test/docker-compose.yml"
+    _fail "every_service_and_network_carries_queue_and_owner_label" "docker compose config failed on test/docker-compose.yml"
 fi
 
 mkdir "${WORK}/bin"
@@ -74,6 +75,25 @@ cat > "${WORK}/bin/docker" << 'FAKE'
 #!/usr/bin/env bash
 echo "$*" >> "${FAKE_DOCKER_LOG}"
 case "$1" in
+    volume | network)
+        if [[ "$2" == ls ]]; then
+            mode="${FAKE_VOLUMES:-absent}"
+            [[ "$1" == network ]] && mode="${FAKE_NETWORKS:-absent}"
+            # the query is `--filter label=...` or `--filter name=...`; FAKE_VIA names the one that answers,
+            # the other one is listed successfully and empty
+            query="${4%%=*}"
+            [[ "${FAKE_VIA:-both}" != both && "${FAKE_VIA}" != "${query}" ]] && exit 0
+            project="${COMPOSE_PROJECT_NAME:-}"
+            case "${mode}" in
+                fail) exit 1 ;;
+                substring) echo "other-${project}_x ffffffff" ;;
+                own) echo "${project}_x ${FAKE_OWNER}" ;;
+                foreign) echo "${project}_x ffffffff" ;;
+                unlabelled) echo "${project}_x " ;;
+                mixed) echo "${project}_x ${FAKE_OWNER}"; echo "${project}_y " ;;
+            esac
+        fi
+        ;;
     ps)
         # the containers as id|label, printed the way the --format of the caller asks: with the id, or the label alone
         case "${FAKE_PS}" in
@@ -95,9 +115,18 @@ case "$1" in
         ;;
     inspect) echo "192.0.2.77" ;;
     image)
+        if [[ "$2" == ls ]]; then
+            case "${FAKE_IMAGE_LS:-present}" in
+                fail) exit 1 ;;
+                absent) exit 0 ;;
+                *) echo "0123456789ab"; exit 0 ;;
+            esac
+        fi
+        [[ "$2" == rm && -n "${FAKE_RM_SLEEP:-}" ]] && { sleep "${FAKE_RM_SLEEP}"; echo "removal finished" >> "${FAKE_DOCKER_LOG}"; }
         [[ "$2" == rm && ( -n "${FAKE_IMAGE_RM_FAILS:-}" || "${FAKE_IMAGE_RM:-}" == fail ) ]] && exit 1
         ;;
     build)
+        [[ -n "${FAKE_BUILD_SLEEP:-}" ]] && sleep "${FAKE_BUILD_SLEEP}"
         [[ "${FAKE_BUILD:-}" == fail ]] && exit 1
         ;;
     compose)
@@ -388,6 +417,192 @@ for probe in 127 126 125 0; do
         _fail "image_contract_reads_docker_status_${probe}_of_the_interpreter_probe_correctly" "${IMAGE_OUTPUT: -600}"
     fi
 done
+
+# the volumes and networks of the project are owner-checked as the containers are: with no container
+# listed, a missing, foreign or mixed owner or a failed listing, found by the label query or by the
+# name query alone, keeps everything; a name that only contains the project name is no resource of it
+for kind in volume network; do
+    for via in name label; do
+        for state in unlabelled foreign mixed fail; do
+            volumes=absent
+            networks=absent
+            if [[ "${kind}" == volume ]]; then volumes="${state}"; else networks="${state}"; fi
+            export FAKE_VOLUMES="${volumes}" FAKE_NETWORKS="${networks}" FAKE_VIA="${via}"
+            _run empty; CHANGED=${DOWN}
+            unset FAKE_VOLUMES FAKE_NETWORKS FAKE_VIA
+            if [[ ${STATUS} -ne 0 && ${CHANGED} -eq 0 && ( "${OUTPUT}" == *"another owner"* || "${OUTPUT}" == *"could not be listed"* ) ]]; then
+                _pass "via_${via}_${state}_${kind}s_keep_the_stack"
+            else
+                _fail "via_${via}_${state}_${kind}s_keep_the_stack" "exit ${STATUS}, changed ${CHANGED}: ${OUTPUT: -300}"
+            fi
+        done
+    done
+    volumes=absent
+    networks=absent
+    if [[ "${kind}" == volume ]]; then volumes=substring; else networks=substring; fi
+    export FAKE_VOLUMES="${volumes}" FAKE_NETWORKS="${networks}" FAKE_VIA=name
+    _run empty; CHANGED=${DOWN}
+    unset FAKE_VOLUMES FAKE_NETWORKS FAKE_VIA
+    if [[ ${CHANGED} -eq 1 ]]; then _pass "unrelated_substring_${kind}_name_does_not_block_the_removal"; else _fail "unrelated_substring_${kind}_name_does_not_block_the_removal" "exit ${STATUS}, changed ${CHANGED}: ${OUTPUT: -300}"; fi
+done
+export FAKE_VOLUMES=own FAKE_NETWORKS=own
+_run empty; CHANGED=${DOWN}
+unset FAKE_VOLUMES FAKE_NETWORKS
+if [[ ${CHANGED} -eq 1 ]]; then _pass "owned_volumes_and_networks_do_not_block_the_removal"; else _fail "owned_volumes_and_networks_do_not_block_the_removal" "exit ${STATUS}, changed ${CHANGED}: ${OUTPUT: -300}"; fi
+
+# negative in a copy: without the volume and network check, the same foreign volume is removed with the stack
+LOOP='for kind in volume network; do'
+NOLOOP='for kind in; do'
+mkdir -p "$(dirname "${FIXTURE}/tests/e2e-mutant.sh")"
+MUTANT=$(<"${FIXTURE}/tests/e2e.sh")
+MUTANT="${MUTANT/"${LOOP}"/"${NOLOOP}"}"
+printf '%s\n' "${MUTANT}" > "${FIXTURE}/tests/e2e-mutant.sh"
+if [[ "${MUTANT}" != *"${LOOP}"* ]]; then
+    : > "${FAKE_DOCKER_LOG}"
+    _remove_leftovers
+    OUTPUT=$(FAKE_PS=empty FAKE_VOLUMES=foreign FAKE_VIA=label bash "${FIXTURE}/tests/e2e-mutant.sh" 2>&1)
+    STATUS=$?
+    CHANGED=0
+    grep -q -E '^(compose .* down|image rm)' "${FAKE_DOCKER_LOG}" && CHANGED=1
+    _remove_leftovers
+    rm -f "${FIXTURE}/tests/e2e-mutant.sh"
+    if [[ ${CHANGED} -eq 1 ]]; then _pass "mutant_without_the_volume_and_network_check_removes_the_foreign_volume"; else _fail "mutant_without_the_volume_and_network_check_removes_the_foreign_volume" "exit ${STATUS}, changed ${CHANGED}: ${OUTPUT: -300}"; fi
+else
+    _fail "mutant_of_the_volume_check_was_built" "the loop of the owner check has another form"
+fi
+
+# the wrapper removes its private tag on every way out: a signal while the build or the check still runs in
+# the foreground ends it with 143 and leaves no tag, also when the lookup or the removal fails; a copy
+# without the exit trap leaves the tag behind
+printf '#!/usr/bin/env bash\nsleep 5\n' > "${WORK}/slow-check.sh"
+for phase in build check; do
+    for failure in none rm ls; do
+        : > "${FAKE_DOCKER_LOG}"
+        sleeper=FAKE_UNUSED=1
+        [[ "${phase}" == build ]] && sleeper=FAKE_BUILD_SLEEP=5
+        injected=FAKE_UNUSED=1
+        [[ "${failure}" == rm ]] && injected=FAKE_IMAGE_RM=fail
+        [[ "${failure}" == ls ]] && injected=FAKE_IMAGE_LS=fail
+        env "${sleeper}" "${injected}" timeout --preserve-status --signal=TERM 2 bash "${FIXTURE}/tests/with-image.sh" "${PRODUCT}" "${WORK}/slow-check.sh" > "${WORK}/interrupted.out" 2>&1
+        STATUS=$?
+        # a failed lookup removes nothing; otherwise the removal is tried, also when it fails
+        if [[ "${failure}" == ls ]]; then
+            ! grep -q -E "^image rm " "${FAKE_DOCKER_LOG}"
+        else
+            grep -q -E "^image rm ${PRODUCT}:check-${OWNER}( |$)" "${FAKE_DOCKER_LOG}"
+        fi
+        REMOVAL=$?
+        if [[ ${STATUS} -eq 143 && ${REMOVAL} -eq 0 ]] && grep -q -E "^image ls --quiet --filter reference=${PRODUCT}:check-${OWNER}" "${FAKE_DOCKER_LOG}"; then
+            _pass "signal_during_the_${phase}_removes_the_tag_and_keeps_143_with_failing_${failure}"
+        else
+            _fail "signal_during_the_${phase}_removes_the_tag_and_keeps_143_with_failing_${failure}" "exit ${STATUS}: $(cat "${FAKE_DOCKER_LOG}")"
+        fi
+    done
+done
+# INT as the first signal ends the wrapper with 130 and removes the tag as well
+: > "${FAKE_DOCKER_LOG}"
+env FAKE_BUILD_SLEEP=5 timeout --preserve-status --signal=INT 2 bash "${FIXTURE}/tests/with-image.sh" "${PRODUCT}" "${WORK}/slow-check.sh" > "${WORK}/interrupted.out" 2>&1
+STATUS=$?
+if [[ ${STATUS} -eq 130 ]] && grep -q -E "^image rm ${PRODUCT}:check-${OWNER}( |$)" "${FAKE_DOCKER_LOG}"; then
+    _pass "int_during_the_build_removes_the_tag_and_keeps_130"
+else
+    _fail "int_during_the_build_removes_the_tag_and_keeps_130" "exit ${STATUS}: $(cat "${FAKE_DOCKER_LOG}")"
+fi
+mkdir -p "${WORK}/leakyimage/tests"
+LEAKY=$(<"${FIXTURE}/tests/with-image.sh")
+TRAP='trap finish EXIT'
+NOTRAP='trap : EXIT'
+LEAKY="${LEAKY/"${TRAP}"/"${NOTRAP}"}"
+if [[ "${LEAKY}" == *"${NOTRAP}"* ]]; then
+    printf '%s\n' "${LEAKY}" > "${WORK}/leakyimage/tests/with-image.sh"
+    : > "${FAKE_DOCKER_LOG}"
+    env FAKE_BUILD_SLEEP=5 timeout --preserve-status --signal=TERM 2 bash "${WORK}/leakyimage/tests/with-image.sh" "${PRODUCT}" "${WORK}/slow-check.sh" > "${WORK}/leaky.out" 2>&1
+    if ! grep -q -E "^image rm " "${FAKE_DOCKER_LOG}"; then _pass "mutant_wrapper_without_the_exit_trap_leaves_the_tag_behind"; else _fail "mutant_wrapper_without_the_exit_trap_leaves_the_tag_behind" "$(cat "${FAKE_DOCKER_LOG}")"; fi
+else
+    _fail "mutant_of_the_wrapper_trap_was_built" "the trap of tests/with-image.sh has another form"
+fi
+
+# a second TERM while the removal of the tag runs does not end the wrapper: the removal is finished, the lock stays
+# held until then and is free after, and the status is that of the first signal; a copy that resets INT and TERM
+# before the cleanup is ended by the second signal
+_twice() {
+    : > "${FAKE_DOCKER_LOG}"
+    env FAKE_BUILD_SLEEP=2 FAKE_RM_SLEEP=10 timeout --preserve-status --signal=TERM 5 timeout --foreground --preserve-status --signal=TERM 1 bash "${FIXTURE}/tests/with-image.sh" "${PRODUCT}" "${WORK}/slow-check.sh" > "${WORK}/twice.out" 2>&1 &
+    local outer=$!
+    for _ in $(seq 1 100); do grep -q "^image rm " "${FAKE_DOCKER_LOG}" && break; sleep 0.1; done
+    sleep 1.5
+    if flock -n "${FIXTURE}/build/image-check.lock" true; then DURING=free; else DURING=held; fi
+    wait "${outer}"
+    STATUS=$?
+    echo "wrapper ended" >> "${FAKE_DOCKER_LOG}"
+    if flock -n "${FIXTURE}/build/image-check.lock" true; then AFTER=free; else AFTER=held; fi
+    if grep -q "^removal finished" "${FAKE_DOCKER_LOG}"; then FINISHED=yes; else FINISHED=no; fi
+    FIN_LINE=$(grep -n "^removal finished" "${FAKE_DOCKER_LOG}" | head -n 1 | cut -d: -f1)
+    END_LINE=$(grep -n "^wrapper ended" "${FAKE_DOCKER_LOG}" | head -n 1 | cut -d: -f1)
+}
+_twice
+if [[ "${DURING}" == held && "${AFTER}" == free && "${FINISHED}" == yes && ${STATUS} -eq 143 && -n "${FIN_LINE}" && -n "${END_LINE}" && ${FIN_LINE} -lt ${END_LINE} ]]; then _pass "second_term_during_the_removal_does_not_end_the_wrapper_and_the_lock_stays_held"; else _fail "second_term_during_the_removal_does_not_end_the_wrapper_and_the_lock_stays_held" "during ${DURING}, after ${AFTER}, removal finished ${FINISHED}, exit ${STATUS}: $(cat "${FAKE_DOCKER_LOG}")"; fi
+mkdir -p "${WORK}/twicewrapper"
+mkdir -p "${WORK}/twicewrapper/tests"
+OLDTRAP="trap '' INT TERM"
+NEWTRAP="trap - INT TERM"
+TWICE=$(<"${FIXTURE}/tests/with-image.sh")
+TWICE="${TWICE/"${OLDTRAP}"/"${NEWTRAP}"}"
+if [[ "${TWICE}" == *"${NEWTRAP}"* && "${TWICE}" != *"${OLDTRAP}"* ]]; then
+    printf '%s\n' "${TWICE}" > "${WORK}/twicewrapper/tests/with-image.sh"
+    _twice_mutant() { :; }
+    : > "${FAKE_DOCKER_LOG}"
+    env FAKE_BUILD_SLEEP=2 FAKE_RM_SLEEP=10 timeout --preserve-status --signal=TERM 5 timeout --foreground --preserve-status --signal=TERM 1 bash "${WORK}/twicewrapper/tests/with-image.sh" "${PRODUCT}" "${WORK}/slow-check.sh" > "${WORK}/twice-mutant.out" 2>&1
+    echo "wrapper ended" >> "${FAKE_DOCKER_LOG}"
+    # the orphaned removal ends later; the wrapper itself must have ended before it
+    sleep 3.5
+    FIN_LINE=$(grep -n "^removal finished" "${FAKE_DOCKER_LOG}" | head -n 1 | cut -d: -f1)
+    END_LINE=$(grep -n "^wrapper ended" "${FAKE_DOCKER_LOG}" | head -n 1 | cut -d: -f1)
+    if [[ -n "${END_LINE}" && ( -z "${FIN_LINE}" || ${END_LINE} -lt ${FIN_LINE} ) ]]; then _pass "mutant_that_resets_int_and_term_before_the_cleanup_is_ended_by_the_second_signal"; else _fail "mutant_that_resets_int_and_term_before_the_cleanup_is_ended_by_the_second_signal" "$(cat "${FAKE_DOCKER_LOG}")"; fi
+else
+    _fail "mutant_of_the_signal_reset_was_built" "the reset of the wrapper has another form"
+fi
+
+# a second INT while the removal of the tag runs does not end the wrapper: the removal is finished, the lock stays
+# held until then and is free after, and the status is that of the first signal; a copy that resets only INT
+# before the cleanup is ended by the second signal
+_twiceint() {
+    : > "${FAKE_DOCKER_LOG}"
+    env FAKE_BUILD_SLEEP=2 FAKE_RM_SLEEP=10 timeout --preserve-status --signal=INT 5 timeout --foreground --preserve-status --signal=TERM 1 bash "${FIXTURE}/tests/with-image.sh" "${PRODUCT}" "${WORK}/slow-check.sh" > "${WORK}/twiceint.out" 2>&1 &
+    local outer=$!
+    for _ in $(seq 1 100); do grep -q "^image rm " "${FAKE_DOCKER_LOG}" && break; sleep 0.1; done
+    sleep 1.5
+    if flock -n "${FIXTURE}/build/image-check.lock" true; then DURING=free; else DURING=held; fi
+    wait "${outer}"
+    STATUS=$?
+    echo "wrapper ended" >> "${FAKE_DOCKER_LOG}"
+    if flock -n "${FIXTURE}/build/image-check.lock" true; then AFTER=free; else AFTER=held; fi
+    if grep -q "^removal finished" "${FAKE_DOCKER_LOG}"; then FINISHED=yes; else FINISHED=no; fi
+    FIN_LINE=$(grep -n "^removal finished" "${FAKE_DOCKER_LOG}" | head -n 1 | cut -d: -f1)
+    END_LINE=$(grep -n "^wrapper ended" "${FAKE_DOCKER_LOG}" | head -n 1 | cut -d: -f1)
+}
+_twiceint
+if [[ "${DURING}" == held && "${AFTER}" == free && "${FINISHED}" == yes && ${STATUS} -eq 143 && -n "${FIN_LINE}" && -n "${END_LINE}" && ${FIN_LINE} -lt ${END_LINE} ]]; then _pass "second_int_during_the_removal_does_not_end_the_wrapper_and_the_lock_stays_held"; else _fail "second_int_during_the_removal_does_not_end_the_wrapper_and_the_lock_stays_held" "during ${DURING}, after ${AFTER}, removal finished ${FINISHED}, exit ${STATUS}: $(cat "${FAKE_DOCKER_LOG}")"; fi
+mkdir -p "${WORK}/twiceintwrapper"
+mkdir -p "${WORK}/twiceintwrapper/tests"
+OLDTRAP="trap '' INT TERM"
+NEWTRAP="trap - INT"$'\n'"    trap '' TERM"
+TWICE=$(<"${FIXTURE}/tests/with-image.sh")
+TWICE="${TWICE/"${OLDTRAP}"/"${NEWTRAP}"}"
+if [[ "${TWICE}" == *"${NEWTRAP}"* && "${TWICE}" != *"${OLDTRAP}"* ]]; then
+    printf '%s\n' "${TWICE}" > "${WORK}/twiceintwrapper/tests/with-image.sh"
+    _twiceint_mutant() { :; }
+    : > "${FAKE_DOCKER_LOG}"
+    env FAKE_BUILD_SLEEP=2 FAKE_RM_SLEEP=10 timeout --preserve-status --signal=INT 5 timeout --foreground --preserve-status --signal=TERM 1 bash "${WORK}/twiceintwrapper/tests/with-image.sh" "${PRODUCT}" "${WORK}/slow-check.sh" > "${WORK}/twiceint-mutant.out" 2>&1
+    echo "wrapper ended" >> "${FAKE_DOCKER_LOG}"
+    # the orphaned removal ends later; the wrapper itself must have ended before it
+    sleep 3.5
+    FIN_LINE=$(grep -n "^removal finished" "${FAKE_DOCKER_LOG}" | head -n 1 | cut -d: -f1)
+    END_LINE=$(grep -n "^wrapper ended" "${FAKE_DOCKER_LOG}" | head -n 1 | cut -d: -f1)
+    if [[ -n "${END_LINE}" && ( -z "${FIN_LINE}" || ${END_LINE} -lt ${FIN_LINE} ) ]]; then _pass "mutant_that_resets_only_int_before_the_cleanup_is_ended_by_the_second_int"; else _fail "mutant_that_resets_only_int_before_the_cleanup_is_ended_by_the_second_int" "$(cat "${FAKE_DOCKER_LOG}")"; fi
+else
+    _fail "mutant_of_the_int_reset_was_built" "the reset of the wrapper has another form"
+fi
 
 echo ""
 echo "==> Ownership contract results: ${PASS} passed, ${FAIL} failed"

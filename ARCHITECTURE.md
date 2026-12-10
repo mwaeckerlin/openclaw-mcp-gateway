@@ -210,9 +210,9 @@ The server starts whether or not the agent gateway answers. `/healthz` asks the 
 | File | Use |
 | --- | --- |
 | `docker-compose.yml` | one server, published on port 4000 of every address of the host, or of `BIND_ADDRESS` where it names one |
-| `test/docker-compose.yml` | the agent gateway `mwaeckerlin/openclaw:gateway`, the server and a test client; `test/generate-pairing.mjs` writes the device identity and the matching pairing record before the start |
+| `test/docker-compose.yml` | the agent gateway `mwaeckerlin/openclaw:gateway` with the model `model-stub` (`test/openai-stub.cjs`), the server and a test client; `test/generate-pairing.mjs` writes the device identity and the matching pairing record before the start |
 
-The test stack has two networks: `openclaw-mcp-gateway` connects the agent gateway and the server and carries the token, `mcp-gateway-test-client` connects the server and the test client. A production stack keeps the same separation; where the agent reaches the server over a network of the [container engine](#container-engine), no port is published at all.
+The test stack has two networks: `openclaw-mcp-gateway` connects the agent gateway, its model `model-stub` and the server and carries the token, `mcp-gateway-test-client` connects the server and the test client. A production stack keeps the same separation; where the agent reaches the server over a network of the [container engine](#container-engine), no port is published at all.
 
 ### 7.2 Build and Publishing
 
